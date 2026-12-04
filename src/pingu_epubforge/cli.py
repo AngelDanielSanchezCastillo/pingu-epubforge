@@ -18,6 +18,7 @@ from pingu_epubforge.core.models import (
     CompressionReport,
     FixReport,
     ForgeReport,
+    PdfConvertReport,
     Severity,
 )
 from pingu_epubforge.tools.auditor import audit_epub
@@ -25,6 +26,7 @@ from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 app = typer.Typer(
     name="pingu-epubforge",
@@ -241,6 +243,27 @@ def _render_forge_report(report: ForgeReport) -> None:
         f"(Errors: {len(report.audit_after.errors)}, Warnings: {len(report.audit_after.warnings)})"
     )
     console.print(Panel(lines, title="EPUB Forge Summary", expand=False))
+
+
+def _render_pdf_convert_report(report: PdfConvertReport) -> None:
+    """Render a PdfConvertReport summary using Rich."""
+    status = (
+        "[bold green]VALID[/bold green]"
+        if report.audit_after.is_valid
+        else "[bold red]ERRORS REMAIN[/bold red]"
+    )
+    lines = (
+        f"[bold]Input PDF:[/bold] {report.input_path} ({report.page_count} pages)\n"
+        f"[bold]Output EPUB:[/bold] {report.output_path} ({_format_bytes(report.output_bytes)})\n"
+        f"[bold]Metadata:[/bold] {report.title} — {report.author} ({report.language})\n"
+        f"[bold]Structure:[/bold] {report.chapter_count} chapters, "
+        f"{report.paragraph_count} paragraphs\n"
+        f"[bold]Images:[/bold] {report.illustrations_kept} illustrations kept, "
+        f"{report.images_discarded_repeated} repeated discarded, "
+        f"{report.images_discarded_small} tiny discarded\n"
+        f"[bold]Post-audit:[/bold] {status}"
+    )
+    console.print(Panel(lines, title="PDF to EPUB Summary", expand=False))
 
 
 def _version_callback(value: bool) -> None:
@@ -655,6 +678,89 @@ def forge_cmd(
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
         _render_forge_report(report)
+
+    if not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("pdf2epub")
+def pdf2epub_cmd(
+    pdf: Annotated[Path, typer.Argument(help="Path to the input PDF file.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path (defaults to <name>.epub).",
+        ),
+    ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option("--title", help="Override book title metadata."),
+    ] = None,
+    author: Annotated[
+        str | None,
+        typer.Option("--author", help="Override book author metadata."),
+    ] = None,
+    language: Annotated[
+        str,
+        typer.Option("--lang", help="BCP 47 language code (e.g. en, es)."),
+    ] = "en",
+    margin_top: Annotated[
+        float,
+        typer.Option("--margin-top", help="Top margin crop ratio [0.0, 0.45)."),
+    ] = 0.07,
+    margin_bottom: Annotated[
+        float,
+        typer.Option("--margin-bottom", help="Bottom margin crop ratio [0.0, 0.45)."),
+    ] = 0.07,
+    min_image_area: Annotated[
+        float,
+        typer.Option("--min-image-area", help="Minimum page-area ratio to keep an illustration."),
+    ] = 0.15,
+    repeat_threshold: Annotated[
+        int,
+        typer.Option(
+            "--repeat-threshold",
+            min=2,
+            help="Discard images repeated across at least this many pages.",
+        ),
+    ] = 3,
+    quality: Annotated[
+        int,
+        typer.Option("--quality", "-q", min=1, max=95, help="JPEG quality for illustrations."),
+    ] = 85,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the conversion report as JSON."),
+    ] = False,
+) -> None:
+    """Convert a digitally typeset PDF into a clean reflowable EPUB (requires [pdf] extra)."""
+    if not pdf.is_file():
+        console.print(f"[red]File not found:[/red] {pdf}")
+        raise typer.Exit(code=2)
+
+    try:
+        report = pdf_to_epub(
+            pdf,
+            output_path=output,
+            title=title,
+            author=author,
+            language=language,
+            margin_top_ratio=margin_top,
+            margin_bottom_ratio=margin_bottom,
+            min_illustration_area_ratio=min_image_area,
+            repeated_image_threshold=repeat_threshold,
+            jpeg_quality=quality,
+        )
+    except (ImportError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_pdf_convert_report(report)
 
     if not report.audit_after.is_valid:
         raise typer.Exit(code=1)

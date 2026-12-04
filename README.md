@@ -1,2 +1,134 @@
 # pingu-epubforge
-A library tools to clean, create, construct and fix files .epub writed in python with a CLI with the objective to all people can build epubs and share it.
+
+**Modular Python library and CLI for inspecting, repairing, compressing, cleaning, and building standards-compliant EPUB files.**
+
+Designed for independent authors, small creators, and e-reader users who want reliable books on Kindle (Send to Kindle), Kobo, and Apple Books without silent content loss.
+
+---
+
+## Features
+
+- **`inspect` / `audit`** — Deep structural and Kindle-compatibility validator:
+  - Enforces EPUB ZIP packaging (`mimetype` first, uncompressed `ZIP_STORED`, exact bytes `application/epub+zip`, no `.DS_Store` / `__MACOSX/`).
+  - Detects Unicode NFC vs. NFD filename mismatches (a common Send to Kindle `E999` root cause) and non-ASCII filenames.
+  - Verifies manifest, spine, `toc.ncx`, EPUB 3 `nav.xhtml`, internal `<img>` / `<a>` targets, footnote back-links, XML well-formedness, and UTF-8 XML declarations.
+  - Summarizes archive size, PNG/JPEG counts, real alpha transparency, and SHA-256 duplicate image groups.
+- **`fix`** — Safe, deterministic structural repair:
+  - Normalizes non-ASCII / NFD filenames to collision-safe ASCII and updates all OPF, NCX, NAV, XHTML, and CSS `url(...)` references.
+  - Automatically repairs broken `toc.ncx` / `nav.xhtml` targets and misaligned footnote back-links when the anchor ID exists uniquely in another chapter.
+  - Adds explicit `<?xml version="1.0" encoding="utf-8"?>` declarations and optionally strips printed-PDF dot leaders and page numbers (`--clean-toc`).
+  - Re-packages non-destructively (`book.fixed.epub` by default) and audits the output automatically.
+- **`compress`** — Smart image optimizer with target-size mode:
+  - Inspects PNG alpha channels with Pillow: converts opaque PNGs (RGB or opaque RGBA) to collision-safe JPEGs while preserving genuinely transparent PNGs by default.
+  - Supports proportional downscaling (`--max-width`, `--max-height`) and adaptive `--max-mb` target-size mode without multi-generation JPEG loss.
+- **`clean`** — Repeated margin/watermark image cleaner:
+  - Detects duplicate image payloads by SHA-256 (both repeated copies and single heavily referenced assets), with `--dry-run` preview and `--max-area-ratio` safeguard to protect full-page illustrations.
+  - **Anchor-preserving DOM cleanup:** when removing empty wrappers like `<p id="page_12"><img .../></p>`, migrates the `id` attribute to the next sibling (or keeps a lightweight anchor) so `toc.ncx` chapter jumps never break.
+- **`forge`** — One-command pipeline (`clean` → `fix` → `compress`) with atomic output and automatic post-audit.
+- **`pdf2epub`** *(optional `[pdf]` extra)* — Geometric PDF → reflowable EPUB converter:
+  - Crops running header/footer margin zones, filters repeated logos and tiny icons, preserves full-page illustrations on dedicated pages, reconstructs wrapped paragraphs, detects chapters, and generates valid EPUB 2 + EPUB 3 navigation.
+
+---
+
+## Installation
+
+Requires **Python 3.11+**.
+
+### With `uv` (recommended)
+
+```bash
+# Run directly without installing globally
+uvx pingu-epubforge --help
+
+# Add to a project (core EPUB tools)
+uv add pingu-epubforge
+
+# With optional geometric PDF-to-EPUB support (PyMuPDF)
+uv add "pingu-epubforge[pdf]"
+```
+
+### With `pip`
+
+```bash
+pip install pingu-epubforge
+# Optional PDF conversion support:
+pip install "pingu-epubforge[pdf]"
+```
+
+Both `pingu-epubforge` and the short alias `epubforge` are installed as CLI commands.
+
+---
+
+## CLI Quickstart
+
+All mutating commands are **non-destructive by default** (writing `<name>.fixed.epub`, `<name>.compressed.epub`, `<name>.cleaned.epub`, or `<name>.forged.epub`). Pass `-o output.epub` for a custom destination or `--in-place` to overwrite atomically. Every command also supports `--json` for scripting and CI pipelines.
+
+```bash
+# 1. Inspect an EPUB for structural & Send to Kindle issues
+pingu-epubforge inspect book.epub
+pingu-epubforge inspect book.epub --json
+
+# 2. Repair Kindle E999 filename/navigation/encoding issues and clean TOC dot leaders
+pingu-epubforge fix book.epub --clean-toc
+
+# 3. Compress opaque PNGs to JPEG and fit under 45 MB (Send to Kindle limit)
+pingu-epubforge compress book.epub --max-mb 45 --max-height 2048
+
+# 4. Preview and remove repeated margin/watermark images safely
+pingu-epubforge clean book.epub --dry-run
+pingu-epubforge clean book.epub --min-repeats 5
+
+# 5. All-in-one pipeline: clean + fix + compress
+pingu-epubforge forge book.epub --max-mb 45 --clean-repeated --fix-kindle --clean-toc
+
+# 6. Convert a digitally typeset PDF into a reflowable EPUB (requires [pdf] extra)
+pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Chapter Collection" --author "Author Name" --lang en
+```
+
+---
+
+## Python Library Usage
+
+```python
+from pingu_epubforge import audit_epub, clean_epub, compress_epub, fix_epub, forge_epub
+
+report = audit_epub("book.epub")
+print(report.is_valid, len(report.errors), len(report.warnings))
+
+fixed = fix_epub("book.epub", clean_toc=True)
+print("Fixed output:", fixed.output_path, "valid:", fixed.audit_after.is_valid)
+
+cleaned = clean_epub("book.epub", dry_run=True, min_repeats=5)
+print("Repeated image groups found:", len(cleaned.candidates))
+
+forged = forge_epub(
+    "book.epub",
+    clean_repeated=True,
+    fix_kindle=True,
+    max_mb=45.0,
+)
+print(f"Saved {forged.saved_percent:.1f}% -> {forged.output_path}")
+```
+
+---
+
+## Development
+
+This repository uses [`uv`](https://docs.astral.sh/uv/) and `pre-commit`:
+
+```bash
+uv sync --all-groups --all-extras
+uv run pre-commit install
+uv run pre-commit run --all-files
+uv run pytest --cov=pingu_epubforge --cov-report=term-missing
+uv run mypy src
+uv build
+```
+
+All automated tests generate 100% synthetic EPUB and PDF fixtures programmatically at runtime. Never commit real books, manuscripts, or copyrighted files.
+
+---
+
+## License
+
+MIT License — Copyright (c) 2026 Angel Daniel Sanchez Castillo. See [LICENSE](LICENSE).

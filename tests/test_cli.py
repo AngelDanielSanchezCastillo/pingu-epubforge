@@ -37,10 +37,10 @@ def test_cli_version_command() -> None:
 
 
 def test_cli_help() -> None:
-    """CLI --help renders usage information with Phase 2 and Phase 3 commands."""
+    """CLI --help renders usage information with all core commands."""
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command_name in ("inspect", "audit", "fix", "compress", "clean", "forge"):
+    for command_name in ("inspect", "audit", "fix", "compress", "clean", "forge", "pdf2epub"):
         assert command_name in result.stdout
 
 
@@ -207,3 +207,30 @@ def test_cli_error_exit_codes(valid_epub: Path, tmp_path: Path) -> None:
     for cmd in ("fix", "compress", "clean", "forge"):
         res = runner.invoke(app, [cmd, str(valid_epub), "-o", str(conflict_out), "--in-place"])
         assert res.exit_code == 2
+
+    missing_pdf = tmp_path / "missing.pdf"
+    res_pdf = runner.invoke(app, ["pdf2epub", str(missing_pdf)])
+    assert res_pdf.exit_code == 2
+
+
+def test_cli_pdf2epub_rich_and_json(synthetic_novel_pdf: Path, tmp_path: Path) -> None:
+    """pdf2epub converts a synthetic PDF via CLI in both Rich and JSON modes."""
+    out_rich = tmp_path / "cli_novel.epub"
+    res_rich = runner.invoke(
+        app,
+        ["pdf2epub", str(synthetic_novel_pdf), "-o", str(out_rich), "--lang", "en"],
+    )
+    assert res_rich.exit_code == 0
+    assert "PDF to EPUB Summary" in res_rich.stdout
+    assert out_rich.is_file()
+
+    out_json = tmp_path / "cli_novel_json.epub"
+    res_json = runner.invoke(
+        app,
+        ["pdf2epub", str(synthetic_novel_pdf), "-o", str(out_json), "--json"],
+    )
+    assert res_json.exit_code == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["chapter_count"] == 2
+    assert payload["illustrations_kept"] == 1
+    assert payload["audit_after"]["is_valid"] is True

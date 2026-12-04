@@ -518,3 +518,61 @@ def epub_with_large_pngs(tmp_path: Path) -> Path:
         chapters=chapters,
         images=images,
     )
+
+
+@pytest.fixture
+def synthetic_novel_pdf(tmp_path: Path) -> Path:
+    """Build a 100% synthetic multi-page typeset novel PDF in ``tmp_path`` using PyMuPDF.
+
+    Includes:
+    - Running top header and bottom page numbers inside margin crop zones
+    - A repeated small margin logo across 4 pages (must be discarded)
+    - A tiny decorative icon on page 1 (must be discarded)
+    - A full-page Pillow-generated illustration on page 3 (must be kept on a dedicated page)
+    - Hard-wrapped paragraphs with hyphenation and two chapters (``Chapter 1`` and ``Chapter 2``)
+    """
+    pymupdf = pytest.importorskip("pymupdf")
+
+    pdf_path = tmp_path / "synthetic_novel.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Synthetic Novel", "author": "Example Author"})
+
+    logo_bytes = make_dummy_image_bytes(60, 20, (190, 170, 150), fmt="PNG", mode="RGB")
+    tiny_icon_bytes = make_dummy_image_bytes(24, 24, (100, 100, 200), fmt="PNG", mode="RGB")
+    full_illus_bytes = make_dummy_image_bytes(420, 620, (40, 90, 140), fmt="PNG", mode="RGB")
+
+    # Page 1: Chapter 1 with wrapped lines, hyphenation, margin header/footer, logo & tiny icon
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((220, 30), "SYNTHETIC HEADER", fontsize=9)
+    p1.insert_text((290, 820), "1", fontsize=9)
+    p1.insert_image(pymupdf.Rect(40, 20, 100, 40), stream=logo_bytes)
+    p1.insert_image(pymupdf.Rect(500, 120, 524, 144), stream=tiny_icon_bytes)
+    p1.insert_text((72, 110), "Chapter 1: Opening", fontsize=18)
+    p1.insert_text((72, 160), "Lorem ipsum dolor sit amet, consectetur adipis-", fontsize=11)
+    p1.insert_text((72, 174), "cing elit, sed do eiusmod tempor incididunt ut labore.", fontsize=11)
+    p1.insert_text((90, 210), "Second paragraph starts with indentation and", fontsize=11)
+    p1.insert_text((72, 224), "continues cleanly onto the next wrapped line.", fontsize=11)
+
+    # Page 2: Continuation of Chapter 1 + repeated logo + margin header/footer
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((220, 30), "SYNTHETIC HEADER", fontsize=9)
+    p2.insert_text((290, 820), "2", fontsize=9)
+    p2.insert_image(pymupdf.Rect(40, 20, 100, 40), stream=logo_bytes)
+    p2.insert_text((90, 120), "Third paragraph on the second page finishes Chapter 1.", fontsize=11)
+
+    # Page 3: Full-page illustration page + repeated logo
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_image(pymupdf.Rect(40, 20, 100, 40), stream=logo_bytes)
+    p3.insert_image(pymupdf.Rect(60, 80, 535, 760), stream=full_illus_bytes)
+
+    # Page 4: Chapter 2 + repeated logo + margin header/footer
+    p4 = doc.new_page(width=595, height=842)
+    p4.insert_text((220, 30), "SYNTHETIC HEADER", fontsize=9)
+    p4.insert_text((290, 820), "4", fontsize=9)
+    p4.insert_image(pymupdf.Rect(40, 20, 100, 40), stream=logo_bytes)
+    p4.insert_text((72, 110), "Chapter 2: Continuation", fontsize=18)
+    p4.insert_text((72, 160), "Ut enim ad minim veniam, quis nostrud exercitation.", fontsize=11)
+
+    doc.save(str(pdf_path))
+    doc.close()
+    return pdf_path

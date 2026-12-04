@@ -331,3 +331,40 @@ class ForgeReport:
             ),
             "audit_after": self.audit_after.to_dict(),
         }
+
+
+@dataclass
+class PdfConvertReport:
+    """Summary of a geometric PDF-to-EPUB conversion."""
+
+    input_path: str
+    output_path: str
+    title: str
+    author: str
+    language: str
+    page_count: int
+    chapter_count: int
+    paragraph_count: int
+    illustrations_kept: int
+    images_discarded_repeated: int
+    images_discarded_small: int
+    output_bytes: int
+    audit_after: AuditReport
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the PDF conversion report to a JSON-friendly dictionary."""
+        return {
+            "input_path": self.input_path,
+            "output_path": self.output_path,
+            "title": self.title,
+            "author": self.author,
+            "language": self.language,
+            "page_count": self.page_count,
+            "chapter_count": self.chapter_count,
+            "paragraph_count": self.paragraph_count,
+            "illustrations_kept": self.illustrations_kept,
+            "images_discarded_repeated": self.images_discarded_repeated,
+            "images_discarded_small": self.images_discarded_small,
+            "output_bytes": self.output_bytes,
+            "audit_after": self.audit_after.to_dict(),
+        }

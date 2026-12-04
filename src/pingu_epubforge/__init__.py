@@ -14,6 +14,7 @@ from pingu_epubforge.core.models import (
     ImageInfo,
     Issue,
     MediaSummary,
+    PdfConvertReport,
     RepeatedImageCandidate,
     Severity,
 )
@@ -22,6 +23,7 @@ from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 __all__ = [
     "AnchorMigration",
@@ -36,6 +38,7 @@ __all__ = [
     "ImageInfo",
     "Issue",
     "MediaSummary",
+    "PdfConvertReport",
     "RepeatedImageCandidate",
     "Severity",
     "__version__",
@@ -44,4 +47,5 @@ __all__ = [
     "compress_epub",
     "fix_epub",
     "forge_epub",
+    "pdf_to_epub",
 ]

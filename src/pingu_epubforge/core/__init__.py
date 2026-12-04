@@ -21,6 +21,7 @@ from pingu_epubforge.core.models import (
     ImageInfo,
     Issue,
     MediaSummary,
+    PdfConvertReport,
     RepeatedImageCandidate,
     Severity,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "ImageInfo",
     "Issue",
     "MediaSummary",
+    "PdfConvertReport",
     "RepeatedImageCandidate",
     "Severity",
     "ZipEntryMeta",
