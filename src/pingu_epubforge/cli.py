@@ -12,9 +12,18 @@ from rich.panel import Panel
 from rich.table import Table
 
 from pingu_epubforge.__version__ import __version__
-from pingu_epubforge.core.models import AuditReport, CompressionReport, FixReport, Severity
+from pingu_epubforge.core.models import (
+    AuditReport,
+    CleanReport,
+    CompressionReport,
+    FixReport,
+    ForgeReport,
+    Severity,
+)
 from pingu_epubforge.tools.auditor import audit_epub
+from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
+from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
 
 app = typer.Typer(
@@ -142,6 +151,96 @@ def _render_compression_report(report: CompressionReport) -> None:
         f"[bold]Post-audit valid:[/bold] {'yes' if report.audit_after.is_valid else 'no'}"
     )
     console.print(Panel(lines, title="EPUB Compression Summary", expand=False))
+
+
+def _render_clean_report(report: CleanReport) -> None:
+    """Render a CleanReport summary and candidate table using Rich."""
+    mode = "[bold yellow]DRY RUN (no files written)[/bold yellow]" if report.dry_run else "APPLIED"
+    audit_line = ""
+    if report.audit_after is not None:
+        valid_str = (
+            "[bold green]PASS[/bold green]"
+            if report.audit_after.is_valid
+            else "[bold red]FAIL[/bold red]"
+        )
+        audit_line = f"\n[bold]Post-audit:[/bold] {valid_str}"
+
+    lines = (
+        f"[bold]Input:[/bold] {report.input_path}\n"
+        f"[bold]Output:[/bold] {report.output_path or '(none)'}  |  [bold]Mode:[/bold] {mode}\n"
+        f"[bold]Removed files:[/bold] {len(report.removed_image_files)}  |  "
+        f"[bold]Removed <img> tags:[/bold] {report.removed_img_tags}  |  "
+        f"[bold]Empty wrappers cleaned:[/bold] {report.removed_empty_wrappers}\n"
+        f"[bold]Anchors preserved:[/bold] {len(report.migrated_anchors)}  |  "
+        f"[bold]TOC labels cleaned:[/bold] {report.cleaned_toc_labels}  |  "
+        f"[bold]Payload removed:[/bold] {_format_bytes(report.bytes_removed)}"
+        f"{audit_line}"
+    )
+    console.print(Panel(lines, title="EPUB Clean Summary", expand=False))
+
+    if report.candidates:
+        table = Table(title="Repeated Image Candidates")
+        table.add_column("SHA-256 (short)")
+        table.add_column("Copies", justify="right")
+        table.add_column("Refs", justify="right")
+        table.add_column("Dimensions")
+        table.add_column("Total Size", justify="right")
+        table.add_column("Action")
+        for cand in report.candidates:
+            dims = f"{cand.width}x{cand.height}" if cand.width and cand.height else "unknown"
+            action = (
+                "[red]REMOVE[/red]"
+                if cand.selected
+                else f"[dim]SKIP ({cand.skip_reason or 'filtered'})[/dim]"
+            )
+            table.add_row(
+                cand.sha256[:12],
+                str(cand.copy_count),
+                str(cand.total_references),
+                dims,
+                _format_bytes(cand.total_size_bytes),
+                action,
+            )
+        console.print(table)
+    else:
+        console.print(
+            f"[green]No repeated images found meeting threshold (min_repeats={report.min_repeats})."
+            "[/green]"
+        )
+
+
+def _render_forge_report(report: ForgeReport) -> None:
+    """Render a combined ForgeReport summary using Rich."""
+    stages: list[str] = []
+    if report.clean_report is not None:
+        stages.append(
+            f"clean ({len(report.clean_report.removed_image_files)} files, "
+            f"{len(report.clean_report.migrated_anchors)} anchors preserved)"
+        )
+    if report.fix_report is not None:
+        stages.append(f"fix ({len(report.fix_report.actions)} actions)")
+    if report.compress_report is not None:
+        stages.append(
+            f"compress ({report.compress_report.converted_count} PNG->JPG, "
+            f"q={report.compress_report.quality_used})"
+        )
+    stages_text = ", ".join(stages) if stages else "repack"
+    status = (
+        "[bold green]VALID[/bold green]"
+        if report.audit_after.is_valid
+        else "[bold red]ERRORS REMAIN[/bold red]"
+    )
+    lines = (
+        f"[bold]Input:[/bold] {report.input_path}\n"
+        f"[bold]Output:[/bold] {report.output_path}\n"
+        f"[bold]Stages:[/bold] {stages_text}\n"
+        f"[bold]Size:[/bold] {_format_bytes(report.original_epub_bytes)} -> "
+        f"{_format_bytes(report.final_epub_bytes)} "
+        f"(saved {_format_bytes(report.saved_bytes)}, {report.saved_percent:.1f}%)\n"
+        f"[bold]Post-audit:[/bold] {status} "
+        f"(Errors: {len(report.audit_after.errors)}, Warnings: {len(report.audit_after.warnings)})"
+    )
+    console.print(Panel(lines, title="EPUB Forge Summary", expand=False))
 
 
 def _version_callback(value: bool) -> None:
@@ -344,6 +443,218 @@ def compress_cmd(
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
         _render_compression_report(report)
+
+    if not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("clean")
+def clean_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to clean.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path (defaults to <name>.cleaned.epub).",
+        ),
+    ] = None,
+    in_place: Annotated[
+        bool,
+        typer.Option(
+            "--in-place",
+            help="Atomically overwrite the input EPUB file instead of writing a new file.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview repeated image candidates without modifying or writing files.",
+        ),
+    ] = False,
+    min_repeats: Annotated[
+        int,
+        typer.Option(
+            "--min-repeats",
+            min=2,
+            help="Minimum copy or HTML reference count for repeated image detection.",
+        ),
+    ] = 5,
+    max_area_ratio: Annotated[
+        float,
+        typer.Option(
+            "--max-area-ratio",
+            help="Safeguard ratio (0, 1] relative to full-page area to protect illustrations.",
+        ),
+    ] = 0.5,
+    no_area_limit: Annotated[
+        bool,
+        typer.Option(
+            "--no-area-limit",
+            help="Disable the max-area-ratio safeguard when cleaning repeated images.",
+        ),
+    ] = False,
+    hashes: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--hash",
+            help="Target only repeated image groups matching this SHA-256 prefix (repeatable).",
+        ),
+    ] = None,
+    clean_toc: Annotated[
+        bool,
+        typer.Option(
+            "--clean-toc",
+            help="Also strip trailing printed-PDF dot leaders and page numbers in TOC.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the clean report as JSON."),
+    ] = False,
+) -> None:
+    """Detect and remove repeated margin/watermark images while preserving chapter anchors."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    effective_ratio: float | None = None if no_area_limit else max_area_ratio
+    try:
+        report = clean_epub(
+            epub,
+            output_path=output,
+            in_place=in_place,
+            dry_run=dry_run,
+            min_repeats=min_repeats,
+            max_area_ratio=effective_ratio,
+            hashes=hashes,
+            clean_toc=clean_toc,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_clean_report(report)
+
+    if report.audit_after is not None and not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("forge")
+def forge_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to process.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path (defaults to <name>.forged.epub).",
+        ),
+    ] = None,
+    in_place: Annotated[
+        bool,
+        typer.Option(
+            "--in-place",
+            help="Atomically overwrite the input EPUB file instead of writing a new file.",
+        ),
+    ] = False,
+    clean_repeated: Annotated[
+        bool,
+        typer.Option(
+            "--clean-repeated",
+            help="Remove repeated margin/watermark images while preserving anchors.",
+        ),
+    ] = False,
+    min_repeats: Annotated[
+        int,
+        typer.Option("--min-repeats", min=2, help="Threshold for --clean-repeated."),
+    ] = 5,
+    max_area_ratio: Annotated[
+        float,
+        typer.Option("--max-area-ratio", help="Illustration safeguard for --clean-repeated."),
+    ] = 0.5,
+    clean_toc: Annotated[
+        bool,
+        typer.Option("--clean-toc", help="Strip trailing dot leaders and page numbers in TOC."),
+    ] = False,
+    fix_kindle: Annotated[
+        bool,
+        typer.Option(
+            "--fix-kindle/--no-fix-kindle",
+            help="Run Kindle structural repairs (ASCII filenames, NCX/links, UTF-8).",
+        ),
+    ] = True,
+    compress: Annotated[
+        bool,
+        typer.Option(
+            "--compress",
+            help="Run PNG->JPEG image optimization (auto-enabled when --max-mb is set).",
+        ),
+    ] = False,
+    max_mb: Annotated[
+        float | None,
+        typer.Option("--max-mb", help="Target maximum EPUB size in megabytes (e.g. 45)."),
+    ] = None,
+    quality: Annotated[
+        int,
+        typer.Option("--quality", "-q", min=1, max=95, help="Initial JPEG quality."),
+    ] = 82,
+    min_quality: Annotated[
+        int,
+        typer.Option("--min-quality", min=1, max=95, help="Minimum JPEG quality floor."),
+    ] = 65,
+    max_width: Annotated[
+        int | None,
+        typer.Option("--max-width", min=64, help="Optional maximum image width in pixels."),
+    ] = None,
+    max_height: Annotated[
+        int | None,
+        typer.Option("--max-height", min=64, help="Optional maximum image height in pixels."),
+    ] = None,
+    flatten_alpha: Annotated[
+        bool,
+        typer.Option("--flatten-alpha", help="Convert transparent PNGs to JPEG over white."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the forge report as JSON."),
+    ] = False,
+) -> None:
+    """Run an all-in-one EPUB pipeline: clean repeated images, fix Kindle issues, and compress."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    try:
+        report = forge_epub(
+            epub,
+            output_path=output,
+            in_place=in_place,
+            clean_repeated=clean_repeated,
+            min_repeats=min_repeats,
+            max_area_ratio=max_area_ratio,
+            clean_toc=clean_toc,
+            fix_kindle=fix_kindle,
+            compress=compress,
+            quality=quality,
+            min_quality=min_quality,
+            max_width=max_width,
+            max_height=max_height,
+            max_mb=max_mb,
+            keep_transparent_png=not flatten_alpha,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_forge_report(report)
 
     if not report.audit_after.is_valid:
         raise typer.Exit(code=1)

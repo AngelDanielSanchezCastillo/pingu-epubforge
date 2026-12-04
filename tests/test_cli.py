@@ -37,10 +37,10 @@ def test_cli_version_command() -> None:
 
 
 def test_cli_help() -> None:
-    """CLI --help renders usage information with Phase 2 commands."""
+    """CLI --help renders usage information with Phase 2 and Phase 3 commands."""
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command_name in ("inspect", "audit", "fix", "compress"):
+    for command_name in ("inspect", "audit", "fix", "compress", "clean", "forge"):
         assert command_name in result.stdout
 
 
@@ -124,3 +124,86 @@ def test_cli_rich_terminal_outputs(
     )
     assert comp_res.exit_code == 0
     assert "EPUB Compression Summary" in comp_res.stdout
+
+
+def test_cli_clean_dry_run_and_apply(
+    epub_with_repeated_images: Path,
+    tmp_path: Path,
+) -> None:
+    """clean supports --dry-run preview and actual anchor-preserving cleanup via CLI."""
+    dry = runner.invoke(app, ["clean", str(epub_with_repeated_images), "--dry-run"])
+    assert dry.exit_code == 0
+    assert "EPUB Clean Summary" in dry.stdout
+    assert "Repeated Image Candidates" in dry.stdout
+
+    out_epub = tmp_path / "cli_cleaned.epub"
+    applied = runner.invoke(
+        app,
+        ["clean", str(epub_with_repeated_images), "-o", str(out_epub), "--json"],
+    )
+    assert applied.exit_code == 0
+    data = json.loads(applied.stdout)
+    assert data["dry_run"] is False
+    assert len(data["removed_image_files"]) == 6
+    assert len(data["migrated_anchors"]) == 6
+    assert data["audit_after"]["is_valid"] is True
+    assert out_epub.is_file()
+
+
+def test_cli_forge_combined_command(
+    epub_with_repeated_images: Path,
+    tmp_path: Path,
+) -> None:
+    """forge executes clean + fix + compress in one command with Rich and JSON output."""
+    out_rich = tmp_path / "cli_forged_rich.epub"
+    res_rich = runner.invoke(
+        app,
+        [
+            "forge",
+            str(epub_with_repeated_images),
+            "-o",
+            str(out_rich),
+            "--max-mb",
+            "45",
+            "--clean-repeated",
+            "--fix-kindle",
+        ],
+    )
+    assert res_rich.exit_code == 0
+    assert "EPUB Forge Summary" in res_rich.stdout
+    assert out_rich.is_file()
+
+    out_json = tmp_path / "cli_forged.epub"
+    res_json = runner.invoke(
+        app,
+        [
+            "forge",
+            str(epub_with_repeated_images),
+            "-o",
+            str(out_json),
+            "--max-mb",
+            "45",
+            "--clean-repeated",
+            "--fix-kindle",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["audit_after"]["is_valid"] is True
+    assert payload["clean_report"] is not None
+    assert payload["fix_report"] is not None
+    assert payload["compress_report"] is not None
+
+
+def test_cli_error_exit_codes(valid_epub: Path, tmp_path: Path) -> None:
+    """Missing input files and mutually exclusive flags exit with code 2 cleanly."""
+    missing = tmp_path / "missing.epub"
+    for cmd in ("inspect", "fix", "compress", "clean", "forge"):
+        res = runner.invoke(app, [cmd, str(missing)])
+        assert res.exit_code == 2
+
+    conflict_out = tmp_path / "conflict.epub"
+    for cmd in ("fix", "compress", "clean", "forge"):
+        res = runner.invoke(app, [cmd, str(valid_epub), "-o", str(conflict_out), "--in-place"])
+        assert res.exit_code == 2

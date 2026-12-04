@@ -9,20 +9,26 @@ from pingu_epubforge.core.epub_io import (
     resolve_output_path,
 )
 from pingu_epubforge.core.models import (
+    AnchorMigration,
     AuditReport,
+    CleanReport,
     CompressedImageResult,
     CompressionReport,
     DuplicateImageGroup,
     FixAction,
     FixReport,
+    ForgeReport,
     ImageInfo,
     Issue,
     MediaSummary,
+    RepeatedImageCandidate,
     Severity,
 )
 
 __all__ = [
+    "AnchorMigration",
     "AuditReport",
+    "CleanReport",
     "CompressedImageResult",
     "CompressionReport",
     "DuplicateImageGroup",
@@ -30,9 +36,11 @@ __all__ = [
     "EpubArchive",
     "FixAction",
     "FixReport",
+    "ForgeReport",
     "ImageInfo",
     "Issue",
     "MediaSummary",
+    "RepeatedImageCandidate",
     "Severity",
     "ZipEntryMeta",
     "extract_epub",

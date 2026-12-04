@@ -138,3 +138,66 @@ def test_compress_max_height_downscaling_and_target_mb(
     ):
         assert resized.size == (150, 300)
         assert resized.format == "JPEG"
+
+
+def test_compress_flatten_alpha_jpeg_recompress_css_and_validation(
+    epub_builder: Callable[..., Path],
+    tmp_path: Path,
+) -> None:
+    """flatten_alpha converts transparent PNGs, recompresses high-q JPEGs, and updates CSS."""
+    import pytest
+
+    trans_png = _make_textured_png(180, 180, mode="RGBA", transparent_corner=True)
+
+    # High-quality JPEG (q=95) that benefits from recompression at q=65.
+    jpg_img = Image.new("RGB", (240, 240))
+    px = jpg_img.load()
+    assert px is not None
+    for y in range(240):
+        for x in range(240):
+            px[x, y] = ((x * 5 + y * 3) % 256, (x * 7 ^ y * 11) % 256, (x * 13 + y) % 256)
+    jpg_buf = io.BytesIO()
+    jpg_img.save(jpg_buf, format="JPEG", quality=95)
+
+    epub_path = epub_builder(
+        tmp_path / "flatten_and_jpg.epub",
+        chapters=[
+            SyntheticChapter(
+                filename="ch1.xhtml",
+                title="Ch1",
+                body_html=(
+                    '<p><img src="images/trans.png" alt="Trans"/></p>\n'
+                    '<p><img src="images/highq.jpg" alt="HighQ"/></p>'
+                ),
+            )
+        ],
+        images=[
+            SyntheticImage(filename="images/trans.png", data=trans_png, media_type="image/png"),
+            SyntheticImage(
+                filename="images/highq.jpg", data=jpg_buf.getvalue(), media_type="image/jpeg"
+            ),
+        ],
+    )
+    with zipfile.ZipFile(epub_path, "a") as zf:
+        zf.writestr("OEBPS/bg.css", b'div { background: url("images/trans.png"); }\n')
+
+    report = compress_epub(
+        epub_path,
+        output_path=tmp_path / "flattened.epub",
+        quality=65,
+        keep_transparent_png=False,
+    )
+    assert report.converted_count == 1
+    assert report.recompressed_count == 1
+    assert report.saved_bytes > 0
+
+    with zipfile.ZipFile(report.output_path, "r") as zf:
+        assert "OEBPS/images/trans.jpg" in zf.namelist()
+        assert "images/trans.jpg" in zf.read("OEBPS/bg.css").decode("utf-8")
+
+    with pytest.raises(ValueError, match="quality"):
+        compress_epub(epub_path, quality=120)
+    with pytest.raises(ValueError, match="min_quality"):
+        compress_epub(epub_path, min_quality=0)
+    with pytest.raises(ValueError, match="max_mb"):
+        compress_epub(epub_path, max_mb=-1.0)

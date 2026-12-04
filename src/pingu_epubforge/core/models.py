@@ -224,3 +224,110 @@ class CompressionReport:
             "results": [asdict(item) for item in self.results],
             "audit_after": self.audit_after.to_dict(),
         }
+
+
+@dataclass(frozen=True)
+class RepeatedImageCandidate:
+    """Candidate group of repeated/duplicated images evaluated by the cleaner."""
+
+    sha256: str
+    paths: list[str]
+    copy_count: int
+    total_references: int
+    width: int | None
+    height: int | None
+    single_size_bytes: int
+    total_size_bytes: int
+    selected: bool
+    skip_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class AnchorMigration:
+    """Record of an element ``id`` preserved when removing an empty image wrapper."""
+
+    file_path: str
+    anchor_id: str
+    strategy: str
+
+
+@dataclass
+class CleanReport:
+    """Summary of repeated-image cleanup and anchor preservation for an EPUB."""
+
+    input_path: str
+    output_path: str | None
+    dry_run: bool
+    min_repeats: int
+    max_area_ratio: float | None
+    candidates: list[RepeatedImageCandidate]
+    removed_image_files: list[str]
+    removed_img_tags: int
+    removed_empty_wrappers: int
+    migrated_anchors: list[AnchorMigration]
+    cleaned_toc_labels: int
+    bytes_removed: int
+    audit_after: AuditReport | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the clean report to a JSON-friendly dictionary."""
+        return {
+            "input_path": self.input_path,
+            "output_path": self.output_path,
+            "dry_run": self.dry_run,
+            "min_repeats": self.min_repeats,
+            "max_area_ratio": self.max_area_ratio,
+            "candidate_count": len(self.candidates),
+            "selected_candidate_count": sum(1 for c in self.candidates if c.selected),
+            "candidates": [asdict(c) for c in self.candidates],
+            "removed_image_files": list(self.removed_image_files),
+            "removed_img_tags": self.removed_img_tags,
+            "removed_empty_wrappers": self.removed_empty_wrappers,
+            "migrated_anchors": [asdict(a) for a in self.migrated_anchors],
+            "cleaned_toc_labels": self.cleaned_toc_labels,
+            "bytes_removed": self.bytes_removed,
+            "audit_after": self.audit_after.to_dict() if self.audit_after is not None else None,
+        }
+
+
+@dataclass
+class ForgeReport:
+    """Summary of a combined ``forge`` pipeline run (clean -> fix -> compress)."""
+
+    input_path: str
+    output_path: str
+    original_epub_bytes: int
+    final_epub_bytes: int
+    clean_report: CleanReport | None
+    fix_report: FixReport | None
+    compress_report: CompressionReport | None
+    audit_after: AuditReport
+
+    @property
+    def saved_bytes(self) -> int:
+        """Total bytes saved across all pipeline stages."""
+        return self.original_epub_bytes - self.final_epub_bytes
+
+    @property
+    def saved_percent(self) -> float:
+        """Percentage of archive size saved across all pipeline stages."""
+        if self.original_epub_bytes <= 0:
+            return 0.0
+        return (self.saved_bytes / self.original_epub_bytes) * 100.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the forge report to a JSON-friendly dictionary."""
+        return {
+            "input_path": self.input_path,
+            "output_path": self.output_path,
+            "original_epub_bytes": self.original_epub_bytes,
+            "final_epub_bytes": self.final_epub_bytes,
+            "saved_bytes": self.saved_bytes,
+            "saved_percent": round(self.saved_percent, 2),
+            "clean_report": self.clean_report.to_dict() if self.clean_report is not None else None,
+            "fix_report": self.fix_report.to_dict() if self.fix_report is not None else None,
+            "compress_report": (
+                self.compress_report.to_dict() if self.compress_report is not None else None
+            ),
+            "audit_after": self.audit_after.to_dict(),
+        }

@@ -14,6 +14,7 @@ from pingu_epubforge.core.epub_io import EpubArchive, is_os_junk, resolve_output
 from pingu_epubforge.core.models import FixAction, FixReport
 from pingu_epubforge.core.xml_utils import (
     XLINK_NS,
+    clean_toc_label,
     ensure_utf8_xml_declaration,
     extract_element_ids,
     extract_opf_path,
@@ -25,21 +26,12 @@ from pingu_epubforge.core.xml_utils import (
     parse_xml,
     parse_xml_lenient,
     resolve_epub_path,
+    serialize_xml_utf8,
 )
 from pingu_epubforge.tools.auditor import audit_epub
 
 _UNSAFE_ASCII_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""", re.IGNORECASE)
-_TOC_DOT_LEADER_RE = re.compile(
-    r"\s*(?:\.{2,}|(?:\.\s+){2,}\.?|…+|·{2,})\s*(?:[0-9]+|[ivxlcdm]+)?\s*$",
-    re.IGNORECASE,
-)
-
-
-def _serialize_xml_utf8(root: etree._Element) -> bytes:
-    """Serialize an lxml element with a canonical double-quoted UTF-8 XML declaration."""
-    body = etree.tostring(root, encoding="utf-8", xml_declaration=False)
-    return b'<?xml version="1.0" encoding="utf-8"?>\n' + body + b"\n"
 
 
 def _sanitize_segment_ascii(segment: str) -> str:
@@ -173,13 +165,7 @@ def _rewrite_xml_references(
 
     if not changed:
         return doc_bytes, False
-    return _serialize_xml_utf8(root), True
-
-
-def _clean_toc_label(text: str) -> str:
-    """Strip trailing printed-PDF dot leaders and page numbers from a TOC label."""
-    cleaned = _TOC_DOT_LEADER_RE.sub("", text).strip()
-    return cleaned if cleaned else text.strip()
+    return serialize_xml_utf8(root), True
 
 
 def _repair_nav_and_clean_toc(
@@ -238,7 +224,7 @@ def _repair_nav_and_clean_toc(
             if is_ncx and tag == "text" and elem.text:
                 parent = elem.getparent()
                 if parent is not None and local_name(parent.tag) == "navLabel":
-                    cleaned = _clean_toc_label(elem.text)
+                    cleaned = clean_toc_label(elem.text)
                     if cleaned != elem.text:
                         actions.append(
                             FixAction(
@@ -251,7 +237,7 @@ def _repair_nav_and_clean_toc(
                         elem.text = cleaned
                         changed = True
             elif not is_ncx and tag == "a" and elem.text:
-                cleaned = _clean_toc_label(elem.text)
+                cleaned = clean_toc_label(elem.text)
                 if cleaned != elem.text:
                     actions.append(
                         FixAction(
@@ -264,7 +250,7 @@ def _repair_nav_and_clean_toc(
                     elem.text = cleaned
                     changed = True
 
-    return _serialize_xml_utf8(root) if changed else doc_bytes
+    return serialize_xml_utf8(root) if changed else doc_bytes
 
 
 def _repair_internal_links(
@@ -314,7 +300,7 @@ def _repair_internal_links(
                     )
                 )
 
-    return _serialize_xml_utf8(root) if changed else doc_bytes
+    return serialize_xml_utf8(root) if changed else doc_bytes
 
 
 def fix_epub(
@@ -414,7 +400,7 @@ def fix_epub(
                 for elem in root_container.iter():
                     if local_name(elem.tag) == "rootfile":
                         elem.set("full-path", renamed_opf)
-                archive.files["META-INF/container.xml"] = _serialize_xml_utf8(root_container)
+                archive.files["META-INF/container.xml"] = serialize_xml_utf8(root_container)
                 opf_path = renamed_opf
 
         # Rewrite references across OPF, NCX, XHTML/HTML, and CSS

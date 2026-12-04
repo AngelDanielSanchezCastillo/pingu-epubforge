@@ -36,6 +36,10 @@ _ENCODING_ATTR_RE = re.compile(
     rb"""encoding\s*=\s*["']([^"']+)["']""",
     re.IGNORECASE,
 )
+_TOC_DOT_LEADER_RE = re.compile(
+    r"\s*(?:\.{2,}|(?:\.\s+){2,}\.?|…+|·{2,})\s*(?:[0-9]+|[ivxlcdm]+)?\s*$",
+    re.IGNORECASE,
+)
 
 _XHTML_MEDIA_TYPES = frozenset(
     {
@@ -280,3 +284,15 @@ def is_image_media_type(media_type: str, path: str = "") -> bool:
         return True
     ext = posixpath.splitext(path.lower())[1]
     return ext in _IMAGE_EXTENSIONS
+
+
+def serialize_xml_utf8(root: etree._Element) -> bytes:
+    """Serialize an lxml element with a canonical double-quoted UTF-8 XML declaration."""
+    body = etree.tostring(root, encoding="utf-8", xml_declaration=False)
+    return b'<?xml version="1.0" encoding="utf-8"?>\n' + body + b"\n"
+
+
+def clean_toc_label(text: str) -> str:
+    """Strip trailing printed-PDF dot leaders and page numbers from a TOC label."""
+    cleaned = _TOC_DOT_LEADER_RE.sub("", text).strip()
+    return cleaned if cleaned else text.strip()

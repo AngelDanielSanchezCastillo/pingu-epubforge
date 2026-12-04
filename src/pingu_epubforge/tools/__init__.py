@@ -1,7 +1,9 @@
 """High-level EPUB inspection, repair, compression, cleaning, and conversion tools."""
 
 from pingu_epubforge.tools.auditor import audit_epub
+from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
+from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
 
-__all__ = ["audit_epub", "compress_epub", "fix_epub"]
+__all__ = ["audit_epub", "clean_epub", "compress_epub", "fix_epub", "forge_epub"]
