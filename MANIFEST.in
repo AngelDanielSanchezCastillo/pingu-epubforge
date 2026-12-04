@@ -1,0 +1,17 @@
+include LICENSE
+include README.md
+include pyproject.toml
+include docs/DESIGN.md
+
+recursive-include src/pingu_epubforge *.py py.typed
+
+prune local_samples
+prune sandbox
+prune private_tests
+prune out
+prune tests
+prune .github
+
+global-exclude *.epub *.pdf *.mobi *.azw3 *.kfx *.cbz *.cbr *.fb2
+global-exclude .DS_Store __MACOSX Thumbs.db ._*
+global-exclude *.py[cod] __pycache__ uv.lock

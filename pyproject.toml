@@ -1,0 +1,99 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pingu-epubforge"
+dynamic = ["version"]
+description = "Modular Python library and CLI for creating, cleaning, compressing, validating, and repairing EPUB files."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Angel Daniel Sanchez Castillo", email = "angeldaniel.sanchezcastillo@gmail.com" },
+]
+keywords = ["epub", "ebook", "kindle", "kobo", "publishing", "cli", "validator", "compressor"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Text Processing :: Markup :: XML",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = [
+    "typer>=0.12.0",
+    "pillow>=10.0.0",
+    "lxml>=5.0.0",
+]
+
+[project.optional-dependencies]
+pdf = [
+    "pymupdf>=1.24.0",
+]
+
+[project.scripts]
+pingu-epubforge = "pingu_epubforge.cli:app"
+epubforge = "pingu_epubforge.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/AngelDanielSanchezCastillo/pingu-epubforge"
+Repository = "https://github.com/AngelDanielSanchezCastillo/pingu-epubforge"
+Issues = "https://github.com/AngelDanielSanchezCastillo/pingu-epubforge/issues"
+
+[dependency-groups]
+dev = [
+    "black>=24.0.0",
+    "ruff>=0.8.0",
+    "mypy>=1.0.0",
+    "lxml-stubs>=0.5.1",
+    "pre-commit>=3.7.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
+]
+test = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "pingu_epubforge.__version__.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pingu_epubforge = ["py.typed"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "W"]
+
+[tool.black]
+target-version = ["py311"]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+strict = true
+warn_unused_configs = true
+warn_return_any = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

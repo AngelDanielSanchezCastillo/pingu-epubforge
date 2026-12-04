@@ -1,0 +1,34 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=100"]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.9.6
+    hooks:
+      - id: ruff
+        args: ["--fix"]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy (src)
+        entry: uv run mypy src
+        language: system
+        types: [python]
+        files: ^src/
+        pass_filenames: false
+
+      - id: forbid-ebook-files
+        name: Block e-book and PDF files from being committed
+        entry: "Forbidden e-book/PDF file detected. Never commit real books to this repo."
+        language: fail
+        files: (?i)\.(epub|pdf|mobi|azw3|kfx|cbz|cbr|fb2)$
