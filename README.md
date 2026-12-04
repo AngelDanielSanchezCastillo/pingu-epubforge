@@ -45,17 +45,25 @@ uv add pingu-epubforge
 
 # With optional geometric PDF-to-EPUB support (PyMuPDF)
 uv add "pingu-epubforge[pdf]"
+
+# With optional MCP 2.0 server support (for Claude Desktop, Antigravity, Cursor, etc.)
+uv add "pingu-epubforge[mcp]"
+
+# Everything (PDF + MCP)
+uv add "pingu-epubforge[all]"
 ```
 
 ### With `pip`
 
 ```bash
 pip install pingu-epubforge
-# Optional PDF conversion support:
+# Optional extras:
 pip install "pingu-epubforge[pdf]"
+pip install "pingu-epubforge[mcp]"
+pip install "pingu-epubforge[all]"
 ```
 
-Both `pingu-epubforge` and the short alias `epubforge` are installed as CLI commands.
+Both `pingu-epubforge` and the short alias `epubforge` are installed as CLI commands (plus `pingu-epubforge-mcp` for the optional MCP server).
 
 ---
 
@@ -109,6 +117,37 @@ forged = forge_epub(
 )
 print(f"Saved {forged.saved_percent:.1f}% -> {forged.output_path}")
 ```
+
+---
+
+## AI Agents: Agent Skill & MCP 2.0 Server
+
+Non-technical readers and authors can let an AI assistant operate `pingu-epubforge` on their behalf in two ways:
+
+### 1. Agent Skill (`SKILL.md`) — Zero Extra Dependencies
+
+For terminal-capable agents (**Antigravity**, **Claude Code**, **Codex**, **Cursor**, **Gemini CLI**), this repository includes a ready-to-use skill at [`.agents/skills/pingu-epubforge/SKILL.md`](.agents/skills/pingu-epubforge/SKILL.md).
+
+It teaches the agent the safe workflow (`inspect --json` → `clean --dry-run --json` → `forge --json` → verify `audit_after.is_valid`) using `uvx pingu-epubforge` with progressive disclosure and zero background processes.
+
+### 2. MCP 2.0 Stdio Server (`[mcp]` extra)
+
+For desktop AI apps without shell access (such as **Claude Desktop**) or any MCP-compatible client, add `pingu-epubforge-mcp` to your `mcp_config.json` / Claude Desktop config. It runs **on-demand over `stdio`** (no open network ports; starts and exits automatically with your client app):
+
+```json
+{
+  "mcpServers": {
+    "pingu-epubforge": {
+      "command": "uvx",
+      "args": ["--from", "pingu-epubforge[all]", "pingu-epubforge-mcp"]
+    }
+  }
+}
+```
+
+Use `"pingu-epubforge[mcp]"` instead of `"[all]"` if you only need the EPUB tools without `PyMuPDF`.
+
+Exposed MCP tools: `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, and `convert_pdf_to_epub`.
 
 ---
 

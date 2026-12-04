@@ -2,6 +2,7 @@ include LICENSE
 include README.md
 include pyproject.toml
 include docs/DESIGN.md
+include .agents/skills/pingu-epubforge/SKILL.md
 
 recursive-include src/pingu_epubforge *.py py.typed
 

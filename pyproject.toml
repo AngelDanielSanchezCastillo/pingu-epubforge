@@ -39,10 +39,18 @@ dependencies = [
 pdf = [
     "pymupdf>=1.24.0",
 ]
+mcp = [
+    "mcp>=2.0.0",
+]
+all = [
+    "pymupdf>=1.24.0",
+    "mcp>=2.0.0",
+]
 
 [project.scripts]
 pingu-epubforge = "pingu_epubforge.cli:app"
 epubforge = "pingu_epubforge.cli:app"
+pingu-epubforge-mcp = "pingu_epubforge.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/AngelDanielSanchezCastillo/pingu-epubforge"
