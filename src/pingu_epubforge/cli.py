@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
 
 from pingu_epubforge.__version__ import __version__
+from pingu_epubforge.core.models import AuditReport, CompressionReport, FixReport, Severity
+from pingu_epubforge.tools.auditor import audit_epub
+from pingu_epubforge.tools.compressor import compress_epub
+from pingu_epubforge.tools.kindle_fixer import fix_epub
 
 app = typer.Typer(
     name="pingu-epubforge",
@@ -14,6 +23,125 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+console = Console()
+
+
+def _format_bytes(size_bytes: int) -> str:
+    """Format byte counts into a concise human-readable string."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    kb = size_bytes / 1024
+    if kb < 1024:
+        return f"{kb:.1f} KB"
+    mb = kb / 1024
+    return f"{mb:.2f} MB"
+
+
+def _render_audit_report(report: AuditReport) -> None:
+    """Render an AuditReport as Rich panels and tables."""
+    status = "[bold green]PASS[/bold green]" if report.is_valid else "[bold red]FAIL[/bold red]"
+    summary_lines = [
+        f"[bold]File:[/bold] {report.epub_path}",
+        f"[bold]Status:[/bold] {status}  "
+        f"(Errors: {len(report.errors)}, Warnings: {len(report.warnings)}, "
+        f"Info: {len(report.infos)})",
+        f"[bold]Title:[/bold] {report.title or 'N/A'}  |  "
+        f"[bold]Author:[/bold] {report.author or 'N/A'}  |  "
+        f"[bold]Lang:[/bold] {report.language or 'N/A'}",
+        f"[bold]Size:[/bold] {_format_bytes(report.media.total_archive_bytes)}  |  "
+        f"[bold]Files:[/bold] {report.media.file_count}  |  "
+        f"[bold]Images:[/bold] {report.media.image_count} "
+        f"(PNG: {report.media.png_count}, JPEG: {report.media.jpeg_count}, "
+        f"Other: {report.media.other_image_count})",
+    ]
+    console.print(Panel("\n".join(summary_lines), title="EPUB Audit Summary", expand=False))
+
+    if report.issues:
+        table = Table(title="Detected Issues", show_lines=False)
+        table.add_column("Severity", style="bold")
+        table.add_column("Code")
+        table.add_column("Location")
+        table.add_column("Message")
+        for issue in report.issues:
+            sev_style = {
+                Severity.ERROR: "[red]ERROR[/red]",
+                Severity.WARNING: "[yellow]WARN[/yellow]",
+                Severity.INFO: "[cyan]INFO[/cyan]",
+            }[issue.severity]
+            table.add_row(sev_style, issue.code, issue.location or "-", issue.message)
+        console.print(table)
+    else:
+        console.print("[green]No structural or Kindle-compatibility issues found.[/green]")
+
+    if report.media.duplicate_groups:
+        dup_table = Table(title="Repeated / Duplicate Images", show_lines=False)
+        dup_table.add_column("SHA-256 (short)")
+        dup_table.add_column("Copies", justify="right")
+        dup_table.add_column("Refs", justify="right")
+        dup_table.add_column("Dimensions")
+        dup_table.add_column("Total Size", justify="right")
+        for group in report.media.duplicate_groups:
+            dims = f"{group.width}x{group.height}" if group.width and group.height else "unknown"
+            dup_table.add_row(
+                group.sha256[:12],
+                str(group.copy_count),
+                str(group.total_references),
+                dims,
+                _format_bytes(group.total_size_bytes),
+            )
+        console.print(dup_table)
+
+
+def _render_fix_report(report: FixReport) -> None:
+    """Render a FixReport summary using Rich."""
+    status = (
+        "[bold green]VALID[/bold green]"
+        if report.audit_after.is_valid
+        else "[bold red]ERRORS REMAIN[/bold red]"
+    )
+    lines = [
+        f"[bold]Input:[/bold] {report.input_path}",
+        f"[bold]Output:[/bold] {report.output_path}",
+        f"[bold]Actions applied:[/bold] {len(report.actions)}",
+        f"[bold]Errors:[/bold] {len(report.audit_before.errors)} -> "
+        f"{len(report.audit_after.errors)}  |  "
+        f"[bold]Warnings:[/bold] {len(report.audit_before.warnings)} -> "
+        f"{len(report.audit_after.warnings)}",
+        f"[bold]Post-fix Audit:[/bold] {status}",
+    ]
+    console.print(Panel("\n".join(lines), title="EPUB Repair Summary", expand=False))
+
+    if report.actions:
+        table = Table(title="Applied Repairs")
+        table.add_column("Kind", style="cyan")
+        table.add_column("Description")
+        for action in report.actions:
+            table.add_row(action.kind, action.description)
+        console.print(table)
+
+
+def _render_compression_report(report: CompressionReport) -> None:
+    """Render a CompressionReport summary using Rich."""
+    target_line = ""
+    if report.target_mb is not None:
+        state = "[green]MET[/green]" if report.target_met else "[yellow]NOT MET[/yellow]"
+        target_line = f"\n[bold]Target ({report.target_mb:.2f} MB):[/bold] {state}"
+
+    lines = (
+        f"[bold]Input:[/bold] {report.input_path}\n"
+        f"[bold]Output:[/bold] {report.output_path}\n"
+        f"[bold]Size:[/bold] {_format_bytes(report.original_epub_bytes)} -> "
+        f"{_format_bytes(report.final_epub_bytes)} "
+        f"(saved {_format_bytes(report.saved_bytes)}, {report.saved_percent:.1f}%)\n"
+        f"[bold]Images:[/bold] {report.converted_count} PNG->JPEG, "
+        f"{report.recompressed_count} recompressed, {report.skipped_count} skipped\n"
+        f"[bold]Settings used:[/bold] quality={report.quality_used}, "
+        f"max_dim={report.max_dimension_used or 'none'}"
+        f"{target_line}\n"
+        f"[bold]Post-audit valid:[/bold] {'yes' if report.audit_after.is_valid else 'no'}"
+    )
+    console.print(Panel(lines, title="EPUB Compression Summary", expand=False))
 
 
 def _version_callback(value: bool) -> None:
@@ -44,6 +172,181 @@ def main(
 def version() -> None:
     """Print the installed pingu-epubforge version."""
     typer.echo(f"pingu-epubforge {__version__}")
+
+
+def _run_inspect(epub: Path, as_json: bool) -> None:
+    """Shared implementation for ``inspect`` and ``audit`` commands."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    report = audit_epub(epub)
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_audit_report(report)
+
+    if not report.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("inspect")
+def inspect_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to inspect.")],
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the full audit report as JSON."),
+    ] = False,
+) -> None:
+    """Inspect an EPUB archive for structural and Kindle-compatibility issues."""
+    _run_inspect(epub, as_json=as_json)
+
+
+@app.command("audit")
+def audit_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to audit.")],
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the full audit report as JSON."),
+    ] = False,
+) -> None:
+    """Alias for ``inspect``: audit an EPUB archive for compatibility issues."""
+    _run_inspect(epub, as_json=as_json)
+
+
+@app.command("fix")
+def fix_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to repair.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path (defaults to <name>.fixed.epub).",
+        ),
+    ] = None,
+    in_place: Annotated[
+        bool,
+        typer.Option(
+            "--in-place",
+            help="Atomically overwrite the input EPUB file instead of writing a new file.",
+        ),
+    ] = False,
+    clean_toc: Annotated[
+        bool,
+        typer.Option(
+            "--clean-toc",
+            help="Strip trailing printed-PDF dot leaders and page numbers from TOC labels.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the repair report as JSON."),
+    ] = False,
+) -> None:
+    """Repair Kindle E999 filename/navigation/encoding issues and re-package cleanly."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    try:
+        report = fix_epub(epub, output_path=output, in_place=in_place, clean_toc=clean_toc)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_fix_report(report)
+
+    if not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("compress")
+def compress_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file to compress.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path (defaults to <name>.compressed.epub).",
+        ),
+    ] = None,
+    in_place: Annotated[
+        bool,
+        typer.Option(
+            "--in-place",
+            help="Atomically overwrite the input EPUB file instead of writing a new file.",
+        ),
+    ] = False,
+    quality: Annotated[
+        int,
+        typer.Option("--quality", "-q", min=1, max=95, help="Initial JPEG quality (1-95)."),
+    ] = 82,
+    max_width: Annotated[
+        int | None,
+        typer.Option("--max-width", min=64, help="Optional maximum image width in pixels."),
+    ] = None,
+    max_height: Annotated[
+        int | None,
+        typer.Option("--max-height", min=64, help="Optional maximum image height in pixels."),
+    ] = None,
+    max_mb: Annotated[
+        float | None,
+        typer.Option("--max-mb", help="Optional target maximum EPUB size in megabytes."),
+    ] = None,
+    min_quality: Annotated[
+        int,
+        typer.Option(
+            "--min-quality",
+            min=1,
+            max=95,
+            help="Minimum JPEG quality floor for adaptive --max-mb mode.",
+        ),
+    ] = 65,
+    flatten_alpha: Annotated[
+        bool,
+        typer.Option(
+            "--flatten-alpha",
+            help="Also convert PNGs with real transparency to JPEG over a white background.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the compression report as JSON."),
+    ] = False,
+) -> None:
+    """Optimize PNG/JPEG images inside an EPUB and optionally target a maximum size."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    try:
+        report = compress_epub(
+            epub,
+            output_path=output,
+            in_place=in_place,
+            quality=quality,
+            max_width=max_width,
+            max_height=max_height,
+            max_mb=max_mb,
+            min_quality=min_quality,
+            keep_transparent_png=not flatten_alpha,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_compression_report(report)
+
+    if not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

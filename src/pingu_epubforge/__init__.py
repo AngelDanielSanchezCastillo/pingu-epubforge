@@ -1,5 +1,35 @@
 """pingu-epubforge: Tools to inspect, fix, compress, clean, and build EPUB files."""
 
 from pingu_epubforge.__version__ import __version__
+from pingu_epubforge.core.models import (
+    AuditReport,
+    CompressedImageResult,
+    CompressionReport,
+    DuplicateImageGroup,
+    FixAction,
+    FixReport,
+    ImageInfo,
+    Issue,
+    MediaSummary,
+    Severity,
+)
+from pingu_epubforge.tools.auditor import audit_epub
+from pingu_epubforge.tools.compressor import compress_epub
+from pingu_epubforge.tools.kindle_fixer import fix_epub
 
-__all__ = ["__version__"]
+__all__ = [
+    "AuditReport",
+    "CompressedImageResult",
+    "CompressionReport",
+    "DuplicateImageGroup",
+    "FixAction",
+    "FixReport",
+    "ImageInfo",
+    "Issue",
+    "MediaSummary",
+    "Severity",
+    "__version__",
+    "audit_epub",
+    "compress_epub",
+    "fix_epub",
+]
