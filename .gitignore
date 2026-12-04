@@ -99,7 +99,7 @@ ipython_config.py
 #   Similar to Pipfile.lock, it is generally recommended to include uv.lock in version control.
 #   This is especially recommended for binary packages to ensure reproducibility, and is more
 #   commonly ignored for libraries.
-# uv.lock
+uv.lock
 
 # poetry
 #   Similar to Pipfile.lock, it is generally recommended to include poetry.lock in version control.
@@ -221,3 +221,42 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# macOS Finder & metadata files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# VSCode files
+.vscode/
+
+# Log files and directories
+logs/
+*.log
+*.log.*
+
+# SDD / AI local artifacts
+.atl/
+
+# =============================================================================
+# STRICT ANTI-COPYRIGHT-LEAK RULES (DO NOT REMOVE)
+# Never commit real books, manuscripts, PDFs, or EPUBs to this repository.
+# Use `local_samples/` for manual local testing only.
+# Unit tests MUST generate synthetic fixtures in memory or temp directories.
+# =============================================================================
+*.epub
+*.pdf
+*.mobi
+*.azw3
+*.kfx
+*.cbz
+*.cbr
+*.fb2
+local_samples/
+sandbox/
+private_tests/
+out/
+
