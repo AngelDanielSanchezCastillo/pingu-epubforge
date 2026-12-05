@@ -8,12 +8,14 @@ from pingu_epubforge.core.models import (
     CompressedImageResult,
     CompressionReport,
     DuplicateImageGroup,
+    EpubMetadata,
     FixAction,
     FixReport,
     ForgeReport,
     ImageInfo,
     Issue,
     MediaSummary,
+    MetadataReport,
     PdfConvertReport,
     RepeatedImageCandidate,
     Severity,
@@ -23,6 +25,7 @@ from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.metadata import read_epub_metadata, update_epub_metadata
 from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 __all__ = [
@@ -32,12 +35,14 @@ __all__ = [
     "CompressedImageResult",
     "CompressionReport",
     "DuplicateImageGroup",
+    "EpubMetadata",
     "FixAction",
     "FixReport",
     "ForgeReport",
     "ImageInfo",
     "Issue",
     "MediaSummary",
+    "MetadataReport",
     "PdfConvertReport",
     "RepeatedImageCandidate",
     "Severity",
@@ -48,4 +53,6 @@ __all__ = [
     "fix_epub",
     "forge_epub",
     "pdf_to_epub",
+    "read_epub_metadata",
+    "update_epub_metadata",
 ]

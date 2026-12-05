@@ -45,12 +45,21 @@ def test_agent_skill_frontmatter_and_sections() -> None:
     assert isinstance(frontmatter["description"], str)
     assert len(frontmatter["description"]) > 40
 
-    for keyword in ("inspect", "fix", "compress", "clean", "forge", "pdf2epub", "--dry-run"):
+    for keyword in (
+        "inspect",
+        "fix",
+        "compress",
+        "clean",
+        "forge",
+        "metadata",
+        "pdf2epub",
+        "--dry-run",
+    ):
         assert keyword in body
 
 
 def test_mcp_server_registers_all_tools_and_annotations() -> None:
-    """MCP 2.x server exposes all 6 tools with accurate ToolAnnotations."""
+    """MCP 2.x server exposes all 8 tools with accurate ToolAnnotations."""
     pytest.importorskip("mcp")
     server = create_mcp_server()
     tools = asyncio.run(server.list_tools())
@@ -63,6 +72,8 @@ def test_mcp_server_registers_all_tools_and_annotations() -> None:
         "clean_epub",
         "forge_epub",
         "convert_pdf_to_epub",
+        "get_epub_metadata",
+        "update_epub_metadata",
     }
 
     inspect_ann = tools_by_name["inspect_epub"].annotations
@@ -136,6 +147,20 @@ def test_mcp_server_tool_invocations_end_to_end(
                 "language": "en",
             },
         )
+        res_get_meta = await server.call_tool(
+            "get_epub_metadata",
+            {"epub_path": str(valid_epub)},
+        )
+        res_upd_meta = await server.call_tool(
+            "update_epub_metadata",
+            {
+                "input_path": str(valid_epub),
+                "output_path": str(tmp_path / "mcp_meta.epub"),
+                "title": "MCP Updated Title",
+                "series": "MCP Series",
+                "series_index": "1",
+            },
+        )
         return {
             "inspect": _extract_tool_payload(res_inspect),
             "fix": _extract_tool_payload(res_fix),
@@ -144,6 +169,8 @@ def test_mcp_server_tool_invocations_end_to_end(
             "clean": _extract_tool_payload(res_clean),
             "forge": _extract_tool_payload(res_forge),
             "pdf": _extract_tool_payload(res_pdf),
+            "get_meta": _extract_tool_payload(res_get_meta),
+            "upd_meta": _extract_tool_payload(res_upd_meta),
         }
 
     results = asyncio.run(_run_all())
@@ -160,6 +187,10 @@ def test_mcp_server_tool_invocations_end_to_end(
     assert results["forge"]["audit_after"]["is_valid"] is True
     assert results["pdf"]["chapter_count"] == 2
     assert results["pdf"]["audit_after"]["is_valid"] is True
+    assert results["get_meta"]["title"] == "Sample Synthetic Book"
+    assert results["upd_meta"]["metadata_after"]["title"] == "MCP Updated Title"
+    assert results["upd_meta"]["metadata_after"]["series"] == "MCP Series"
+    assert results["upd_meta"]["audit_after"]["is_valid"] is True
 
 
 def test_mcp_server_missing_sdk_raises_actionable_error(monkeypatch: pytest.MonkeyPatch) -> None:

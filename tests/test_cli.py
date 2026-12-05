@@ -40,7 +40,16 @@ def test_cli_help() -> None:
     """CLI --help renders usage information with all core commands."""
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command_name in ("inspect", "audit", "fix", "compress", "clean", "forge", "pdf2epub"):
+    for command_name in (
+        "inspect",
+        "audit",
+        "fix",
+        "compress",
+        "clean",
+        "forge",
+        "metadata",
+        "pdf2epub",
+    ):
         assert command_name in result.stdout
 
 
@@ -234,3 +243,38 @@ def test_cli_pdf2epub_rich_and_json(synthetic_novel_pdf: Path, tmp_path: Path) -
     assert payload["chapter_count"] == 2
     assert payload["illustrations_kept"] == 1
     assert payload["audit_after"]["is_valid"] is True
+
+
+def test_cli_metadata_read_and_update(valid_epub: Path, tmp_path: Path) -> None:
+    """metadata CLI reads without modifying and updates selected fields non-destructively."""
+    res_read = runner.invoke(app, ["metadata", str(valid_epub)])
+    assert res_read.exit_code == 0
+    assert "Sample Synthetic Book" in res_read.stdout
+
+    res_json = runner.invoke(app, ["metadata", str(valid_epub), "--json"])
+    assert res_json.exit_code == 0
+    assert json.loads(res_json.stdout)["title"] == "Sample Synthetic Book"
+
+    out_meta = tmp_path / "cli_meta.epub"
+    res_upd = runner.invoke(
+        app,
+        [
+            "metadata",
+            str(valid_epub),
+            "-o",
+            str(out_meta),
+            "--title",
+            "CLI Updated Title",
+            "--series",
+            "CLI Series",
+            "--series-index",
+            "1",
+            "--json",
+        ],
+    )
+    assert res_upd.exit_code == 0
+    data = json.loads(res_upd.stdout)
+    assert data["metadata_after"]["title"] == "CLI Updated Title"
+    assert data["metadata_after"]["author"] == "Example Author"
+    assert data["metadata_after"]["series"] == "CLI Series"
+    assert data["audit_after"]["is_valid"] is True

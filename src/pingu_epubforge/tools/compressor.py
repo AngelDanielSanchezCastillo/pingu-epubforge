@@ -10,6 +10,12 @@ from pathlib import Path
 from lxml import etree
 from PIL import Image, UnidentifiedImageError
 
+from pingu_epubforge.core.cover_utils import (
+    DEFAULT_COVER_SIZE,
+    find_cover_member_path,
+    normalize_epub_cover,
+    parse_cover_size,
+)
 from pingu_epubforge.core.epub_io import EpubArchive, is_os_junk, resolve_output_path
 from pingu_epubforge.core.models import CompressedImageResult, CompressionReport
 from pingu_epubforge.core.xml_utils import (
@@ -24,7 +30,7 @@ from pingu_epubforge.core.xml_utils import (
 from pingu_epubforge.tools.auditor import audit_epub
 
 _CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)([^'")]+)\1\s*\)""", re.IGNORECASE)
-_ADAPTIVE_DIMENSIONS = (2048, 1600, 1280, 1024)
+_ADAPTIVE_DIMENSIONS = (2048, 1600, 1280, 1024, 800)
 
 
 def _serialize_xml_utf8(root: etree._Element) -> bytes:
@@ -89,7 +95,7 @@ def _resize_if_needed(
 
 
 def _encode_jpeg(image: Image.Image, quality: int) -> bytes:
-    """Encode a Pillow image as progressive RGB JPEG."""
+    """Encode a Pillow image as baseline RGB JPEG for maximum e-reader compatibility."""
     if image.mode in {"RGBA", "LA"}:
         background = Image.new("RGB", image.size, (255, 255, 255))
         rgba = image.convert("RGBA")
@@ -101,7 +107,7 @@ def _encode_jpeg(image: Image.Image, quality: int) -> bytes:
         rgb = image
 
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+    rgb.save(buf, format="JPEG", quality=quality, optimize=True, progressive=False)
     return buf.getvalue()
 
 
@@ -218,6 +224,8 @@ def _optimize_pass(
     max_width: int | None,
     max_height: int | None,
     keep_transparent_png: bool,
+    cover_member: str | None = None,
+    cover_size: str | None = DEFAULT_COVER_SIZE,
 ) -> tuple[EpubArchive, list[CompressedImageResult], int, int, int]:
     """Run a single non-destructive optimization pass from original source bytes."""
     new_files: dict[str, bytes] = {}
@@ -233,6 +241,8 @@ def _optimize_pass(
     skipped_count = 0
 
     for member in list(new_files.keys()):
+        if cover_member is not None and member == cover_member:
+            continue
         ext = posixpath.splitext(member.lower())[1]
         if ext not in {".png", ".jpg", ".jpeg"}:
             continue
@@ -360,6 +370,47 @@ def _optimize_pass(
         entries_meta=[],
         archive_size_bytes=source_archive.archive_size_bytes,
     )
+
+    if cover_member is not None and cover_member in candidate_archive.files:
+        orig_cov_len = len(candidate_archive.files[cover_member])
+        cov_modified, new_cov_path, _ = normalize_epub_cover(
+            candidate_archive,
+            opf_path,
+            cover_size=cover_size,
+            quality=max(quality, 75),
+        )
+        if cov_modified and new_cov_path is not None and new_cov_path in candidate_archive.files:
+            new_cov_len = len(candidate_archive.files[new_cov_path])
+            was_png = posixpath.splitext(cover_member.lower())[1] == ".png"
+            converted_cov = was_png and new_cov_path != cover_member
+            if converted_cov:
+                converted_count += 1
+            else:
+                recompressed_count += 1
+            results.append(
+                CompressedImageResult(
+                    original_path=cover_member,
+                    new_path=new_cov_path,
+                    original_bytes=orig_cov_len,
+                    new_bytes=new_cov_len,
+                    converted_to_jpeg=converted_cov,
+                    resized=True,
+                )
+            )
+        else:
+            skipped_count += 1
+            results.append(
+                CompressedImageResult(
+                    original_path=cover_member,
+                    new_path=cover_member,
+                    original_bytes=orig_cov_len,
+                    new_bytes=orig_cov_len,
+                    converted_to_jpeg=False,
+                    resized=False,
+                    skipped_reason="cover_kept",
+                )
+            )
+
     return candidate_archive, results, converted_count, recompressed_count, skipped_count
 
 
@@ -387,6 +438,7 @@ def compress_epub(
     max_mb: float | None = None,
     min_quality: int = 65,
     keep_transparent_png: bool = True,
+    cover_size: str | None = DEFAULT_COVER_SIZE,
 ) -> CompressionReport:
     """Optimize images inside an EPUB and optionally target a maximum file size.
 
@@ -417,6 +469,7 @@ def compress_epub(
         raise ValueError("min_quality must be between 1 and 95.")
     if max_mb is not None and max_mb <= 0:
         raise ValueError("max_mb must be greater than 0.")
+    parse_cover_size(cover_size)
 
     src = Path(input_path)
     dest = resolve_output_path(
@@ -434,6 +487,7 @@ def compress_epub(
             opf_path = extract_opf_path(container_bytes)
         except etree.XMLSyntaxError:
             opf_path = None
+    cover_member = find_cover_member_path(opf_path, source_archive.files)
 
     target_bytes = int(max_mb * 1024 * 1024) if max_mb is not None else None
 
@@ -459,7 +513,9 @@ def compress_epub(
     chosen_dim: int | None = max_height or max_width
     target_met = True
 
-    for attempt_q, attempt_w, attempt_h in attempts:
+    idx = 0
+    while idx < len(attempts):
+        attempt_q, attempt_w, attempt_h = attempts[idx]
         cand_archive, res, conv, recomp, skip = _optimize_pass(
             source_archive,
             opf_path,
@@ -467,6 +523,8 @@ def compress_epub(
             max_width=attempt_w,
             max_height=attempt_h,
             keep_transparent_png=keep_transparent_png,
+            cover_member=cover_member,
+            cover_size=cover_size,
         )
         packaged_size = len(cand_archive.to_epub_bytes(strip_os_junk=True))
 
@@ -482,6 +540,21 @@ def compress_epub(
             target_met = True
             break
         target_met = False
+
+        # Adaptive skip: when the current archive is far above target_bytes, skip
+        # small intermediate quality steps and jump directly to stronger reduction.
+        next_idx = idx + 1
+        if target_bytes is not None and next_idx < len(attempts):
+            overshoot = packaged_size / max(1, target_bytes)
+            if overshoot >= 1.6 and attempt_w is None and attempt_h is None:
+                # Quality tweaks alone rarely cut size by >40%; jump to first resize step.
+                for jump_i in range(next_idx, len(attempts)):
+                    if attempts[jump_i][1] is not None or attempts[jump_i][2] is not None:
+                        next_idx = jump_i
+                        break
+            elif overshoot >= 1.35 and (next_idx + 1) < len(attempts):
+                next_idx += 1
+        idx = next_idx
 
     assert chosen_archive is not None
     final_size = chosen_archive.write(dest, strip_os_junk=True)

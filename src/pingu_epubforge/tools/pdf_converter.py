@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import importlib
 import io
@@ -9,6 +10,7 @@ import re
 import statistics
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -17,19 +19,63 @@ from xml.sax.saxutils import escape
 
 from PIL import Image, UnidentifiedImageError
 
+from pingu_epubforge.core.cover_utils import (
+    DEFAULT_COVER_SIZE,
+    find_sidecar_cover_image,
+    fit_illustration_bytes,
+    load_external_cover_bytes,
+    normalize_cover_bytes,
+    parse_cover_size,
+    render_centered_svg_page_xhtml,
+    render_cover_xhtml,
+)
 from pingu_epubforge.core.epub_io import EPUB_MIMETYPE_BYTES, EpubArchive
 from pingu_epubforge.core.models import PdfConvertReport
 from pingu_epubforge.tools.auditor import audit_epub
 
-_CHAPTER_HEADING_RE = re.compile(
-    r"^(?:"
-    r"chapter|cap[íi]tulo|prologue|pr[óo]logo|epilogue|ep[íi]logo|"
-    r"part|parte|book|libro|act|acto|appendix|ap[ée]ndice|"
-    r"interlude|interludio|afterword|postfacio|preface|prefacio"
-    r")\b.*$",
+_NUMBERED_CHAPTER_RE = re.compile(
+    r"^(?:chapter|cap[íi]tulo|part|parte|book|libro|act|acto|volume|volumen)"
+    r"\s+(?:[0-9]+|[ivxlcdm]+)\b.{0,80}$",
+    re.IGNORECASE,
+)
+_STANDALONE_SECTION_RE = re.compile(
+    r"^(?:prologue|pr[óo]logo|epilogue|ep[íi]logo|interlude|interludio|"
+    r"afterword|postfacio|preface|prefacio|appendix|ap[ée]ndice|"
+    r"introduction|introducci[óo]n|extra)(?:\s*[:\-—].{0,70})?$",
     re.IGNORECASE,
 )
 _SENTENCE_END_CHARS = (".", "!", "?", "…", '"', "”", "»", "’", "'", ")", "]")
+_PDF_DATE_RE = re.compile(r"(?:D:)?(\d{4})(\d{2})?(\d{2})?")
+_EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _sanitize_pdf_author(raw_author: str | None) -> str:
+    """Return a clean author string, ignoring raw email addresses from PDF metadata.
+
+    Amazon Send to Kindle ingestion filters can reject EPUBs whose ``<dc:creator>``
+    is a raw email address inherited from a PDF's author field.
+    """
+    cleaned = (raw_author or "").strip()
+    if not cleaned or _EMAIL_ADDRESS_RE.match(cleaned):
+        return "Unknown Author"
+    return cleaned
+
+
+def _parse_pdf_iso_date(raw_date: str | None) -> str | None:
+    """Parse a PDF metadata date (e.g. ``D:20250124120000Z``) into ``YYYY-MM-DD``."""
+    if not raw_date:
+        return None
+    match = _PDF_DATE_RE.search(raw_date.strip())
+    if match is None:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2) or "1")
+    day = int(match.group(3) or "1")
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
 
 _DEFAULT_CSS = """\
 body {
@@ -100,16 +146,18 @@ class _SpineSection:
     title: str
     xhtml_bytes: bytes
     in_toc: bool = True
+    has_svg: bool = False
 
 
 @dataclass
 class _ImageAsset:
-    """Extracted illustration asset destined for ``OEBPS/images/``."""
+    """Extracted illustration or cover asset destined for ``OEBPS/images/``."""
 
     item_id: str
     filename: str
     media_type: str
     data: bytes
+    is_cover: bool = False
 
 
 @dataclass
@@ -118,6 +166,7 @@ class _ChapterDraft:
 
     title: str
     paragraphs: list[str] = field(default_factory=list)
+    in_toc: bool = True
 
 
 def _import_pymupdf() -> ModuleType:
@@ -153,12 +202,20 @@ def _has_real_transparency(image: Image.Image) -> bool:
 
 
 def _prepare_illustration_bytes(
-    raw_bytes: bytes, *, jpeg_quality: int = 85
-) -> tuple[bytes, str, str]:
-    """Normalize an extracted illustration to JPEG (or PNG if transparent).
+    raw_bytes: bytes,
+    *,
+    jpeg_quality: int = 85,
+    fit_portrait: bool = True,
+    target_size: tuple[int, int] = (1600, 2560),
+) -> tuple[bytes, str, str, int, int]:
+    """Normalize an extracted illustration to JPEG (or PNG if transparent) with dimensions.
+
+    When ``fit_portrait`` is ``True``, portrait illustrations whose aspect ratio is close
+    to ``target_size`` are gently fitted to match full-page proportion so facing pages align
+    evenly; horizontal/landscape or transparent artwork is never cropped.
 
     Returns:
-        ``(encoded_bytes, extension, media_type)``.
+        ``(encoded_bytes, extension, media_type, width, height)``.
     """
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
@@ -166,13 +223,20 @@ def _prepare_illustration_bytes(
             if _has_real_transparency(img):
                 buf = io.BytesIO()
                 img.save(buf, format="PNG", optimize=True)
-                return buf.getvalue(), ".png", "image/png"
+                return buf.getvalue(), ".png", "image/png", img.size[0], img.size[1]
+            if fit_portrait:
+                fitted_bytes, fw, fh, _ = fit_illustration_bytes(
+                    raw_bytes,
+                    target_size=target_size,
+                    quality=jpeg_quality,
+                )
+                return fitted_bytes, ".jpg", "image/jpeg", fw, fh
             rgb = img.convert("RGB") if img.mode != "RGB" else img
             buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
-            return buf.getvalue(), ".jpg", "image/jpeg"
+            rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=False)
+            return buf.getvalue(), ".jpg", "image/jpeg", rgb.size[0], rgb.size[1]
     except (UnidentifiedImageError, OSError):
-        return raw_bytes, ".jpg", "image/jpeg"
+        return raw_bytes, ".jpg", "image/jpeg", 1600, 2560
 
 
 def _extract_page_lines(
@@ -297,15 +361,18 @@ def _is_chapter_heading(
 ) -> bool:
     """Decide whether a text line represents a chapter or section heading."""
     text = line.text.strip()
-    if not text or len(text) > 120:
+    if not text or len(text) > 90 or text.endswith((",", ";")):
         return False
-    if _CHAPTER_HEADING_RE.match(text):
-        return True
-    return (
-        line.font_size >= median_body_size * heading_size_ratio
-        and len(text) <= 90
-        and not text.endswith((",", ";"))
-    )
+
+    larger_font = line.font_size >= median_body_size * heading_size_ratio
+    slightly_larger_or_bold = line.font_size >= median_body_size * 1.12 or line.is_bold
+
+    if _NUMBERED_CHAPTER_RE.match(text):
+        # Accept numbered chapters (e.g. "Chapter 1", "Capítulo II") unless clearly long prose.
+        return not text.endswith(".") or slightly_larger_or_bold
+    if _STANDALONE_SECTION_RE.match(text):
+        return not text.endswith(".") or slightly_larger_or_bold
+    return larger_font and not text.endswith(".")
 
 
 def _join_wrapped_text(current: str, next_text: str) -> str:
@@ -324,20 +391,28 @@ def _join_wrapped_text(current: str, next_text: str) -> str:
     return f"{current} {next_text}"
 
 
-def _render_chapter_xhtml(title: str, paragraphs: list[str], *, anchor_id: str) -> bytes:
-    """Render a clean reflowable XHTML 1.1 chapter document."""
+def _render_chapter_xhtml(
+    title: str,
+    paragraphs: list[str],
+    *,
+    anchor_id: str,
+    show_heading: bool = True,
+    language: str = "en",
+) -> bytes:
+    """Render a clean reflowable EPUB 3.0 XHTML5 chapter document."""
     p_html = "\n".join(f"  <p>{escape(p)}</p>" for p in paragraphs)
+    heading_line = f'  <h1 id="{escape(anchor_id)}">{escape(title)}</h1>\n' if show_heading else ""
+    lang_esc = escape(language or "en")
     doc = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
-        '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
-        '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+        "<!DOCTYPE html>\n"
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{lang_esc}">\n'
         "<head>\n"
         f"  <title>{escape(title)}</title>\n"
         '  <link rel="stylesheet" type="text/css" href="styles.css"/>\n'
         "</head>\n"
         "<body>\n"
-        f'  <h1 id="{escape(anchor_id)}">{escape(title)}</h1>\n'
+        f"{heading_line}"
         f"{p_html}\n"
         "</body>\n"
         "</html>\n"
@@ -345,25 +420,23 @@ def _render_chapter_xhtml(title: str, paragraphs: list[str], *, anchor_id: str) 
     return doc.encode("utf-8")
 
 
-def _render_illustration_xhtml(title: str, image_href: str) -> bytes:
-    """Render a dedicated full-page illustration XHTML document."""
-    doc = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
-        '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
-        '<html xmlns="http://www.w3.org/1999/xhtml">\n'
-        "<head>\n"
-        f"  <title>{escape(title)}</title>\n"
-        '  <link rel="stylesheet" type="text/css" href="styles.css"/>\n'
-        "</head>\n"
-        "<body>\n"
-        '  <div class="illustration-page">\n'
-        f'    <img src="{escape(image_href)}" alt="{escape(title)}"/>\n'
-        "  </div>\n"
-        "</body>\n"
-        "</html>\n"
+def _render_illustration_xhtml(
+    title: str,
+    image_href: str,
+    width: int,
+    height: int,
+    *,
+    language: str = "en",
+) -> bytes:
+    """Render a dedicated full-page centered SVG illustration EPUB 3.0 XHTML document."""
+    return render_centered_svg_page_xhtml(
+        image_href,
+        width,
+        height,
+        title=title,
+        language=language,
+        epub3=True,
     )
-    return doc.encode("utf-8")
 
 
 def _render_container_xml() -> bytes:
@@ -387,8 +460,14 @@ def _render_opf(
     book_id: str,
     sections: list[_SpineSection],
     images: list[_ImageAsset],
+    date: str | None = None,
+    publisher: str | None = None,
+    description: str | None = None,
+    subjects: Sequence[str] | None = None,
+    series: str | None = None,
+    series_index: str | None = None,
 ) -> bytes:
-    """Render a valid OPF package document with manifest and spine."""
+    """Render a valid OPF package document with full Dublin Core & series metadata."""
     manifest_lines = [
         '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
         '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
@@ -397,28 +476,66 @@ def _render_opf(
     spine_lines: list[str] = []
 
     for sec in sections:
+        svg_prop = ' properties="svg"' if sec.has_svg else ""
         manifest_lines.append(
             f'    <item id="{escape(sec.item_id)}" href="{escape(sec.filename)}" '
-            'media-type="application/xhtml+xml"/>'
+            f'media-type="application/xhtml+xml"{svg_prop}/>'
         )
         spine_lines.append(f'    <itemref idref="{escape(sec.item_id)}"/>')
 
+    cover_item_id: str | None = None
     for img in images:
+        props_attr = ' properties="cover-image"' if img.is_cover else ""
+        if img.is_cover:
+            cover_item_id = img.item_id
         manifest_lines.append(
             f'    <item id="{escape(img.item_id)}" href="{escape(img.filename)}" '
-            f'media-type="{escape(img.media_type)}"/>'
+            f'media-type="{escape(img.media_type)}"{props_attr}/>'
         )
 
+    modified_ts = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    extra_meta: list[str] = [f'    <meta property="dcterms:modified">{modified_ts}</meta>']
+    if date:
+        extra_meta.append(f"    <dc:date>{escape(date)}</dc:date>")
+    if publisher:
+        extra_meta.append(f"    <dc:publisher>{escape(publisher)}</dc:publisher>")
+    if description:
+        extra_meta.append(f"    <dc:description>{escape(description)}</dc:description>")
+    if subjects:
+        for subj in subjects:
+            cleaned = subj.strip()
+            if cleaned:
+                extra_meta.append(f"    <dc:subject>{escape(cleaned)}</dc:subject>")
+    has_series = bool(series and series.strip())
+    if has_series and series is not None:
+        s_clean = escape(series.strip())
+        extra_meta.append(f'    <meta name="calibre:series" content="{s_clean}"/>')
+        extra_meta.append(
+            f'    <meta property="belongs-to-collection" id="series-collection">{s_clean}</meta>'
+        )
+    if series_index and series_index.strip():
+        si_clean = escape(series_index.strip())
+        extra_meta.append(f'    <meta name="calibre:series_index" content="{si_clean}"/>')
+        if has_series:
+            extra_meta.append(
+                f'    <meta refines="#series-collection" property="group-position">'
+                f"{si_clean}</meta>"
+            )
+    if cover_item_id:
+        extra_meta.append(f'    <meta name="cover" content="{escape(cover_item_id)}"/>')
+
+    extra_meta_xml = "\n" + "\n".join(extra_meta)
     manifest_xml = "\n".join(manifest_lines)
     spine_xml = "\n".join(spine_lines)
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">\n'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId">\n'
         '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
         f"    <dc:title>{escape(title)}</dc:title>\n"
         f"    <dc:creator>{escape(author)}</dc:creator>\n"
         f"    <dc:language>{escape(language)}</dc:language>\n"
-        f'    <dc:identifier id="BookId">{escape(book_id)}</dc:identifier>\n'
+        f'    <dc:identifier id="BookId">{escape(book_id)}</dc:identifier>'
+        f"{extra_meta_xml}\n"
         "  </metadata>\n"
         "  <manifest>\n"
         f"{manifest_xml}\n"
@@ -459,18 +576,19 @@ def _render_ncx(title: str, book_id: str, sections: list[_SpineSection]) -> byte
     return xml.encode("utf-8")
 
 
-def _render_nav(title: str, sections: list[_SpineSection]) -> bytes:
-    """Render EPUB 3 ``nav.xhtml``."""
+def _render_nav(title: str, sections: list[_SpineSection], *, language: str = "en") -> bytes:
+    """Render strict EPUB 3.0 ``nav.xhtml``."""
     toc_sections = [s for s in sections if s.in_toc] or sections[:1]
     items = "\n".join(
         f'        <li><a href="{escape(sec.filename)}">{escape(sec.title)}</a></li>'
         for sec in toc_sections
     )
+    lang_esc = escape(language or "en")
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         "<!DOCTYPE html>\n"
         '<html xmlns="http://www.w3.org/1999/xhtml" '
-        'xmlns:epub="http://www.idpf.org/2007/ops">\n'
+        f'xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{lang_esc}">\n'
         "<head>\n"
         f"  <title>{escape(title)}</title>\n"
         "</head>\n"
@@ -494,6 +612,13 @@ def pdf_to_epub(
     title: str | None = None,
     author: str | None = None,
     language: str = "en",
+    publisher: str | None = None,
+    date: str | None = None,
+    description: str | None = None,
+    subjects: Sequence[str] | None = None,
+    identifier: str | None = None,
+    series: str | None = None,
+    series_index: str | None = None,
     margin_top_ratio: float = 0.07,
     margin_bottom_ratio: float = 0.07,
     margin_left_ratio: float = 0.03,
@@ -503,6 +628,12 @@ def pdf_to_epub(
     heading_size_ratio: float = 1.35,
     paragraph_gap_ratio: float = 0.75,
     jpeg_quality: int = 85,
+    extract_cover: bool = True,
+    cover_size: str | None = DEFAULT_COVER_SIZE,
+    cover_search_pages: int = 5,
+    cover_page: int | None = None,
+    cover_image: Path | str | None = None,
+    fit_illustrations: bool = True,
 ) -> PdfConvertReport:
     """Convert a digitally typeset PDF into a clean, reflowable EPUB archive.
 
@@ -546,6 +677,14 @@ def pdf_to_epub(
         raise ValueError("min_illustration_area_ratio must be in (0.0, 1.0].")
     if repeated_image_threshold < 2:
         raise ValueError("repeated_image_threshold must be at least 2.")
+    if cover_search_pages < 1:
+        raise ValueError("cover_search_pages must be at least 1.")
+    if cover_image is not None and cover_page is not None:
+        raise ValueError("Cannot specify both cover_image and cover_page.")
+    if cover_page is not None and cover_page < 1:
+        raise ValueError("cover_page is 1-based and must be at least 1.")
+    parsed_cover_size = parse_cover_size(cover_size)
+    illus_target_size = parsed_cover_size or (1600, 2560)
 
     src = Path(input_path)
     if not src.is_file():
@@ -557,8 +696,21 @@ def pdf_to_epub(
     doc = pymupdf.open(str(src))
     try:
         meta = doc.metadata or {}
-        resolved_title = (title or str(meta.get("title") or "")).strip() or src.stem
-        resolved_author = (author or str(meta.get("author") or "")).strip() or "Unknown Author"
+        resolved_title = (
+            (title or str(meta.get("title") or "")).strip()
+            or src.stem.replace("_", " ").strip()
+            or src.stem
+        )
+        resolved_author = (
+            author.strip()
+            if author and author.strip()
+            else _sanitize_pdf_author(str(meta.get("author") or ""))
+        )
+        resolved_date = (
+            (date.strip() if date else None)
+            or _parse_pdf_iso_date(str(meta.get("creationDate") or ""))
+            or datetime.date.today().isoformat()
+        )
         page_count = len(doc)
 
         lines_by_page: dict[int, list[_TextLine]] = {}
@@ -630,25 +782,157 @@ def pdf_to_epub(
     # Reconstruct chapters, paragraphs, and illustration pages in reading order
     spine_sections: list[_SpineSection] = []
     image_assets: list[_ImageAsset] = []
+    has_cover = False
+    cover_dimensions: tuple[int, int] | None = None
+
+    # Cover resolution priority:
+    # 1. Explicit external `cover_image` (supports TIFF, PNG, WebP, BMP, GIF, JPG -> JPEG)
+    # 2. Explicit 1-based `cover_page` inside the PDF (errors if page has no image)
+    # 3. Automatic sidecar image with same stem next to the PDF (e.g. Book.pdf + Book.tiff)
+    # 4. Auto-detect within the first `cover_search_pages` (default 5) before chapters start
+    def _attach_cover_asset(
+        cov_bytes: bytes,
+        cov_ext: str,
+        cov_mtype: str,
+        cov_w: int,
+        cov_h: int,
+    ) -> None:
+        nonlocal has_cover, cover_dimensions
+        cover_rel = f"images/cover{cov_ext}"
+        image_assets.append(
+            _ImageAsset(
+                item_id="cover-image",
+                filename=cover_rel,
+                media_type=cov_mtype,
+                data=cov_bytes,
+                is_cover=True,
+            )
+        )
+        spine_sections.append(
+            _SpineSection(
+                item_id="cover",
+                filename="cover.xhtml",
+                title="Cover",
+                xhtml_bytes=render_cover_xhtml(
+                    cover_rel,
+                    cov_w,
+                    cov_h,
+                    title=resolved_title,
+                    language=language,
+                    epub3=True,
+                ),
+                in_toc=False,
+                has_svg=True,
+            )
+        )
+        has_cover = True
+        cover_dimensions = (cov_w, cov_h)
+
+    if cover_image is not None:
+        cov_bytes, cov_w, cov_h = load_external_cover_bytes(
+            cover_image,
+            cover_size=cover_size,
+            quality=max(jpeg_quality, 85),
+        )
+        _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+    elif cover_page is not None:
+        if cover_page > page_count:
+            raise ValueError(
+                f"cover_page={cover_page} is out of range for PDF with {page_count} page(s)."
+            )
+        page_idx = cover_page - 1
+        page_all_imgs = images_by_page.get(page_idx, [])
+        page_kept_imgs = kept_images_by_page.get(page_idx, [])
+        pool = page_kept_imgs if page_kept_imgs else page_all_imgs
+        if not pool:
+            raise ValueError(f"Page {cover_page} does not contain an image to use as cover.")
+        chosen = max(pool, key=lambda p: p.area_ratio)
+        if chosen in page_kept_imgs:
+            page_kept_imgs.remove(chosen)
+        if parsed_cover_size is not None:
+            cov_bytes, cov_w, cov_h = normalize_cover_bytes(
+                chosen.raw_bytes,
+                parsed_cover_size,
+                quality=max(jpeg_quality, 85),
+            )
+            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+        else:
+            cov_bytes, cov_ext, cov_mtype, cov_w, cov_h = _prepare_illustration_bytes(
+                chosen.raw_bytes,
+                jpeg_quality=max(jpeg_quality, 85),
+                fit_portrait=False,
+            )
+            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h)
+    elif extract_cover and page_count >= 1:
+        sidecar = find_sidecar_cover_image(src)
+        if sidecar is not None:
+            cov_bytes, cov_w, cov_h = load_external_cover_bytes(
+                sidecar,
+                cover_size=cover_size,
+                quality=max(jpeg_quality, 85),
+            )
+            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+        else:
+            search_limit = min(cover_search_pages, page_count)
+            for cand_idx in range(search_limit):
+                cand_lines = lines_by_page.get(cand_idx, [])
+                cand_text_len = sum(len(ln.text) for ln in cand_lines)
+                cand_images = kept_images_by_page.get(cand_idx, [])
+
+                if cand_images and cand_text_len <= 120:
+                    best_cover = max(cand_images, key=lambda p: p.area_ratio)
+                    if best_cover.area_ratio >= 0.45:
+                        cand_images.remove(best_cover)
+                        if parsed_cover_size is not None:
+                            cov_bytes, cov_w, cov_h = normalize_cover_bytes(
+                                best_cover.raw_bytes,
+                                parsed_cover_size,
+                                quality=max(jpeg_quality, 85),
+                            )
+                            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+                        else:
+                            cov_bytes, cov_ext, cov_mtype, cov_w, cov_h = (
+                                _prepare_illustration_bytes(
+                                    best_cover.raw_bytes,
+                                    jpeg_quality=max(jpeg_quality, 85),
+                                    fit_portrait=False,
+                                )
+                            )
+                            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h)
+                        break
+
+                starts_story = cand_text_len > 450 or any(
+                    _NUMBERED_CHAPTER_RE.match(ln.text.strip()) for ln in cand_lines
+                )
+                if starts_story:
+                    break
+
     chapter_counter = 0
+    toc_chapter_counter = 0
     illus_counter = 0
     total_paragraphs = 0
 
     current_chapter: _ChapterDraft | None = None
+    last_chapter_title: str | None = None
+    continuing_after_illustration = False
     current_para = ""
     prev_line: _TextLine | None = None
 
     def _flush_paragraph() -> None:
-        nonlocal current_para, current_chapter, total_paragraphs
+        nonlocal current_para, current_chapter, total_paragraphs, continuing_after_illustration
         if current_para.strip():
             if current_chapter is None:
-                current_chapter = _ChapterDraft(title=resolved_title)
+                if continuing_after_illustration and last_chapter_title is not None:
+                    current_chapter = _ChapterDraft(title=last_chapter_title, in_toc=False)
+                else:
+                    current_chapter = _ChapterDraft(title=resolved_title, in_toc=True)
+                continuing_after_illustration = False
             current_chapter.paragraphs.append(current_para.strip())
             total_paragraphs += 1
         current_para = ""
 
     def _flush_chapter() -> None:
-        nonlocal current_chapter, chapter_counter
+        nonlocal current_chapter, chapter_counter, toc_chapter_counter, last_chapter_title
         _flush_paragraph()
         if current_chapter is None:
             return
@@ -656,12 +940,17 @@ def pdf_to_epub(
             current_chapter = None
             return
         chapter_counter += 1
+        if current_chapter.in_toc:
+            toc_chapter_counter += 1
+            last_chapter_title = current_chapter.title
         item_id = f"ch_{chapter_counter:03d}"
         filename = f"chapter_{chapter_counter:03d}.xhtml"
         xhtml_bytes = _render_chapter_xhtml(
             current_chapter.title,
             current_chapter.paragraphs,
             anchor_id=item_id,
+            show_heading=current_chapter.in_toc,
+            language=language,
         )
         spine_sections.append(
             _SpineSection(
@@ -669,10 +958,49 @@ def pdf_to_epub(
                 filename=filename,
                 title=current_chapter.title,
                 xhtml_bytes=xhtml_bytes,
-                in_toc=True,
+                in_toc=current_chapter.in_toc,
             )
         )
         current_chapter = None
+
+    def _emit_illustrations(placements: list[_ImagePlacement]) -> None:
+        nonlocal illus_counter, continuing_after_illustration
+        _flush_paragraph()
+        if current_chapter is not None and current_chapter.paragraphs:
+            _flush_chapter()
+            continuing_after_illustration = True
+        for plc in placements:
+            illus_counter += 1
+            img_bytes, ext, media_type, img_w, img_h = _prepare_illustration_bytes(
+                plc.raw_bytes,
+                jpeg_quality=jpeg_quality,
+                fit_portrait=fit_illustrations,
+                target_size=illus_target_size,
+            )
+            img_id = f"img_{illus_counter:03d}"
+            img_rel = f"images/illustration_{illus_counter:03d}{ext}"
+            image_assets.append(
+                _ImageAsset(
+                    item_id=img_id,
+                    filename=img_rel,
+                    media_type=media_type,
+                    data=img_bytes,
+                )
+            )
+            sec_id = f"illus_{illus_counter:03d}"
+            sec_title = f"Illustration {illus_counter}"
+            spine_sections.append(
+                _SpineSection(
+                    item_id=sec_id,
+                    filename=f"illustration_{illus_counter:03d}.xhtml",
+                    title=sec_title,
+                    xhtml_bytes=_render_illustration_xhtml(
+                        sec_title, img_rel, img_w, img_h, language=language
+                    ),
+                    in_toc=False,
+                    has_svg=True,
+                )
+            )
 
     for page_idx in range(page_count):
         page_lines = lines_by_page.get(page_idx, [])
@@ -680,35 +1008,7 @@ def pdf_to_epub(
 
         # If a page holds full-page illustration(s) and no body text, emit dedicated page(s)
         if page_illus and not page_lines:
-            _flush_paragraph()
-            for plc in page_illus:
-                if current_chapter is not None and current_chapter.paragraphs:
-                    _flush_chapter()
-                illus_counter += 1
-                img_bytes, ext, media_type = _prepare_illustration_bytes(
-                    plc.raw_bytes, jpeg_quality=jpeg_quality
-                )
-                img_id = f"img_{illus_counter:03d}"
-                img_rel = f"images/illustration_{illus_counter:03d}{ext}"
-                image_assets.append(
-                    _ImageAsset(
-                        item_id=img_id,
-                        filename=img_rel,
-                        media_type=media_type,
-                        data=img_bytes,
-                    )
-                )
-                sec_id = f"illus_{illus_counter:03d}"
-                sec_title = f"Illustration {illus_counter}"
-                spine_sections.append(
-                    _SpineSection(
-                        item_id=sec_id,
-                        filename=f"illustration_{illus_counter:03d}.xhtml",
-                        title=sec_title,
-                        xhtml_bytes=_render_illustration_xhtml(sec_title, img_rel),
-                        in_toc=False,
-                    )
-                )
+            _emit_illustrations(page_illus)
             prev_line = None
             continue
 
@@ -721,6 +1021,7 @@ def pdf_to_epub(
                 # Merge consecutive heading lines on the same page before body starts
                 if (
                     current_chapter is not None
+                    and current_chapter.in_toc
                     and not current_chapter.paragraphs
                     and not current_para
                     and prev_line is not None
@@ -729,12 +1030,17 @@ def pdf_to_epub(
                     current_chapter.title = f"{current_chapter.title} — {line.text}"
                 else:
                     _flush_chapter()
-                    current_chapter = _ChapterDraft(title=line.text)
+                    current_chapter = _ChapterDraft(title=line.text, in_toc=True)
+                    continuing_after_illustration = False
                 prev_line = line
                 continue
 
             if current_chapter is None:
-                current_chapter = _ChapterDraft(title=resolved_title)
+                if continuing_after_illustration and last_chapter_title is not None:
+                    current_chapter = _ChapterDraft(title=last_chapter_title, in_toc=False)
+                else:
+                    current_chapter = _ChapterDraft(title=resolved_title, in_toc=True)
+                continuing_after_illustration = False
 
             # Decide whether this line starts a new paragraph
             start_new_para = False
@@ -763,35 +1069,7 @@ def pdf_to_epub(
 
         # Emit any large illustrations that shared a page with text after the page's text
         if page_illus:
-            _flush_paragraph()
-            for plc in page_illus:
-                if current_chapter is not None and current_chapter.paragraphs:
-                    _flush_chapter()
-                illus_counter += 1
-                img_bytes, ext, media_type = _prepare_illustration_bytes(
-                    plc.raw_bytes, jpeg_quality=jpeg_quality
-                )
-                img_id = f"img_{illus_counter:03d}"
-                img_rel = f"images/illustration_{illus_counter:03d}{ext}"
-                image_assets.append(
-                    _ImageAsset(
-                        item_id=img_id,
-                        filename=img_rel,
-                        media_type=media_type,
-                        data=img_bytes,
-                    )
-                )
-                sec_id = f"illus_{illus_counter:03d}"
-                sec_title = f"Illustration {illus_counter}"
-                spine_sections.append(
-                    _SpineSection(
-                        item_id=sec_id,
-                        filename=f"illustration_{illus_counter:03d}.xhtml",
-                        title=sec_title,
-                        xhtml_bytes=_render_illustration_xhtml(sec_title, img_rel),
-                        in_toc=False,
-                    )
-                )
+            _emit_illustrations(page_illus)
             prev_line = None
 
     _flush_chapter()
@@ -799,17 +1077,24 @@ def pdf_to_epub(
     if not spine_sections:
         # Ensure even an empty/image-less PDF yields a structurally valid minimal EPUB
         chapter_counter = 1
+        toc_chapter_counter = 1
         spine_sections.append(
             _SpineSection(
                 item_id="ch_001",
                 filename="chapter_001.xhtml",
                 title=resolved_title,
-                xhtml_bytes=_render_chapter_xhtml(resolved_title, [], anchor_id="ch_001"),
+                xhtml_bytes=_render_chapter_xhtml(
+                    resolved_title, [], anchor_id="ch_001", language=language
+                ),
                 in_toc=True,
             )
         )
 
-    book_id = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'pingu-epubforge:{resolved_title}')}"
+    book_id = (
+        identifier.strip()
+        if identifier and identifier.strip()
+        else f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'pingu-epubforge:{resolved_title}')}"
+    )
 
     files: dict[str, bytes] = {
         "mimetype": EPUB_MIMETYPE_BYTES,
@@ -821,9 +1106,15 @@ def pdf_to_epub(
             book_id=book_id,
             sections=spine_sections,
             images=image_assets,
+            date=resolved_date,
+            publisher=publisher.strip() if publisher else None,
+            description=description.strip() if description else None,
+            subjects=subjects,
+            series=series,
+            series_index=series_index,
         ),
         "OEBPS/toc.ncx": _render_ncx(resolved_title, book_id, spine_sections),
-        "OEBPS/nav.xhtml": _render_nav(resolved_title, spine_sections),
+        "OEBPS/nav.xhtml": _render_nav(resolved_title, spine_sections, language=language),
         "OEBPS/styles.css": _DEFAULT_CSS.encode("utf-8"),
     }
     for sec in spine_sections:
@@ -847,11 +1138,13 @@ def pdf_to_epub(
         author=resolved_author,
         language=language,
         page_count=page_count,
-        chapter_count=chapter_counter,
+        chapter_count=toc_chapter_counter or chapter_counter,
         paragraph_count=total_paragraphs,
         illustrations_kept=illus_counter,
         images_discarded_repeated=discarded_repeated,
         images_discarded_small=discarded_small,
         output_bytes=output_bytes,
         audit_after=audit_after,
+        has_cover=has_cover,
+        cover_dimensions=cover_dimensions,
     )

@@ -12,12 +12,15 @@ from rich.panel import Panel
 from rich.table import Table
 
 from pingu_epubforge.__version__ import __version__
+from pingu_epubforge.core.cover_utils import DEFAULT_COVER_SIZE
 from pingu_epubforge.core.models import (
     AuditReport,
     CleanReport,
     CompressionReport,
+    EpubMetadata,
     FixReport,
     ForgeReport,
+    MetadataReport,
     PdfConvertReport,
     Severity,
 )
@@ -26,6 +29,7 @@ from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.metadata import read_epub_metadata, update_epub_metadata
 from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 app = typer.Typer(
@@ -252,10 +256,16 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
         if report.audit_after.is_valid
         else "[bold red]ERRORS REMAIN[/bold red]"
     )
+    cover_line = (
+        f"yes ({report.cover_dimensions[0]}x{report.cover_dimensions[1]})"
+        if report.has_cover and report.cover_dimensions
+        else ("yes" if report.has_cover else "no")
+    )
     lines = (
         f"[bold]Input PDF:[/bold] {report.input_path} ({report.page_count} pages)\n"
         f"[bold]Output EPUB:[/bold] {report.output_path} ({_format_bytes(report.output_bytes)})\n"
         f"[bold]Metadata:[/bold] {report.title} — {report.author} ({report.language})\n"
+        f"[bold]Cover:[/bold] {cover_line}  |  "
         f"[bold]Structure:[/bold] {report.chapter_count} chapters, "
         f"{report.paragraph_count} paragraphs\n"
         f"[bold]Images:[/bold] {report.illustrations_kept} illustrations kept, "
@@ -264,6 +274,42 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
         f"[bold]Post-audit:[/bold] {status}"
     )
     console.print(Panel(lines, title="PDF to EPUB Summary", expand=False))
+
+
+def _render_metadata_table(meta: EpubMetadata, *, title: str = "EPUB Metadata") -> None:
+    """Render an EpubMetadata record as a clean Rich table."""
+    table = Table(title=title, show_header=True)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Title", meta.title or "-")
+    table.add_row("Author", meta.author or "-")
+    table.add_row("Language", meta.language or "-")
+    table.add_row("Publisher", meta.publisher or "-")
+    table.add_row("Date", meta.date or "-")
+    table.add_row("Series", meta.series or "-")
+    table.add_row("Series Index", meta.series_index or "-")
+    table.add_row("Subjects", ", ".join(meta.subjects) if meta.subjects else "-")
+    table.add_row("Identifier", meta.identifier or "-")
+    table.add_row("Description", meta.description or "-")
+    console.print(table)
+
+
+def _render_metadata_report(report: MetadataReport) -> None:
+    """Render a MetadataReport summary and updated table."""
+    status = (
+        "[bold green]VALID[/bold green]"
+        if report.audit_after is not None and report.audit_after.is_valid
+        else "[bold red]ERRORS REMAIN[/bold red]"
+    )
+    fields = ", ".join(report.updated_fields) if report.updated_fields else "none"
+    lines = (
+        f"[bold]Input:[/bold] {report.input_path}\n"
+        f"[bold]Output:[/bold] {report.output_path}\n"
+        f"[bold]Updated fields:[/bold] {fields}\n"
+        f"[bold]Post-audit:[/bold] {status}"
+    )
+    console.print(Panel(lines, title="EPUB Metadata Updated", expand=False))
+    _render_metadata_table(report.metadata_after, title="Current Metadata")
 
 
 def _version_callback(value: bool) -> None:
@@ -361,6 +407,37 @@ def fix_cmd(
             help="Strip trailing printed-PDF dot leaders and page numbers from TOC labels.",
         ),
     ] = False,
+    cover_size: Annotated[
+        str,
+        typer.Option(
+            "--cover-size",
+            help="Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep').",
+        ),
+    ] = DEFAULT_COVER_SIZE,
+    cover_image: Annotated[
+        Path | None,
+        typer.Option(
+            "--cover-image",
+            help="Optional external image (JPG/PNG/WebP/TIFF/BMP) to set as the EPUB cover.",
+        ),
+    ] = None,
+    fit_illustrations: Annotated[
+        bool,
+        typer.Option(
+            "--fit-illustrations/--no-fit-illustrations",
+            help="Center standalone illustrations and gently fit near-standard portrait art.",
+        ),
+    ] = True,
+    normalize_layout: Annotated[
+        bool,
+        typer.Option(
+            "--normalize-layout",
+            help=(
+                "Fix Word/Calibre CSS-table dialogue indents, excessive left block margins, "
+                "and double line-height."
+            ),
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the repair report as JSON."),
@@ -372,8 +449,17 @@ def fix_cmd(
         raise typer.Exit(code=2)
 
     try:
-        report = fix_epub(epub, output_path=output, in_place=in_place, clean_toc=clean_toc)
-    except ValueError as exc:
+        report = fix_epub(
+            epub,
+            output_path=output,
+            in_place=in_place,
+            clean_toc=clean_toc,
+            cover_size=cover_size,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
+            normalize_layout=normalize_layout,
+        )
+    except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
 
@@ -436,6 +522,13 @@ def compress_cmd(
             help="Also convert PNGs with real transparency to JPEG over a white background.",
         ),
     ] = False,
+    cover_size: Annotated[
+        str,
+        typer.Option(
+            "--cover-size",
+            help="Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep').",
+        ),
+    ] = DEFAULT_COVER_SIZE,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the compression report as JSON."),
@@ -457,6 +550,7 @@ def compress_cmd(
             max_mb=max_mb,
             min_quality=min_quality,
             keep_transparent_png=not flatten_alpha,
+            cover_size=cover_size,
         )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}")
@@ -642,6 +736,62 @@ def forge_cmd(
         bool,
         typer.Option("--flatten-alpha", help="Convert transparent PNGs to JPEG over white."),
     ] = False,
+    cover_size: Annotated[
+        str,
+        typer.Option(
+            "--cover-size",
+            help="Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep').",
+        ),
+    ] = DEFAULT_COVER_SIZE,
+    cover_image: Annotated[
+        Path | None,
+        typer.Option(
+            "--cover-image",
+            help="Optional external image (JPG/PNG/WebP/TIFF/BMP) to set as the EPUB cover.",
+        ),
+    ] = None,
+    fit_illustrations: Annotated[
+        bool,
+        typer.Option(
+            "--fit-illustrations/--no-fit-illustrations",
+            help="Center standalone illustrations and gently fit near-standard portrait art.",
+        ),
+    ] = True,
+    normalize_layout: Annotated[
+        bool,
+        typer.Option(
+            "--normalize-layout",
+            help=(
+                "Fix Word/Calibre CSS-table dialogue indents, excessive left block margins, "
+                "and double line-height."
+            ),
+        ),
+    ] = False,
+    title: Annotated[str | None, typer.Option("--title", help="Override book title.")] = None,
+    author: Annotated[str | None, typer.Option("--author", help="Override book author.")] = None,
+    language: Annotated[
+        str | None, typer.Option("--lang", help="Override BCP 47 language.")
+    ] = None,
+    publisher: Annotated[
+        str | None, typer.Option("--publisher", help="Override publisher metadata.")
+    ] = None,
+    date: Annotated[
+        str | None, typer.Option("--date", help="Override publication date (YYYY-MM-DD).")
+    ] = None,
+    description: Annotated[
+        str | None, typer.Option("--description", help="Override synopsis/description.")
+    ] = None,
+    subjects: Annotated[
+        list[str] | None,
+        typer.Option("--subject", help="Replace subject/genre tag (repeatable)."),
+    ] = None,
+    series: Annotated[str | None, typer.Option("--series", help="Set series name.")] = None,
+    series_index: Annotated[
+        str | None, typer.Option("--series-index", help="Set volume/index in series.")
+    ] = None,
+    identifier: Annotated[
+        str | None, typer.Option("--identifier", help="Override identifier/ISBN.")
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the forge report as JSON."),
@@ -669,8 +819,22 @@ def forge_cmd(
             max_height=max_height,
             max_mb=max_mb,
             keep_transparent_png=not flatten_alpha,
+            cover_size=cover_size,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
+            normalize_layout=normalize_layout,
+            title=title,
+            author=author,
+            language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
         )
-    except ValueError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
 
@@ -706,6 +870,27 @@ def pdf2epub_cmd(
         str,
         typer.Option("--lang", help="BCP 47 language code (e.g. en, es)."),
     ] = "en",
+    publisher: Annotated[
+        str | None, typer.Option("--publisher", help="Optional publisher metadata.")
+    ] = None,
+    date: Annotated[
+        str | None,
+        typer.Option("--date", help="Publication date YYYY-MM-DD (defaults to PDF date or today)."),
+    ] = None,
+    description: Annotated[
+        str | None, typer.Option("--description", help="Optional synopsis/description.")
+    ] = None,
+    subjects: Annotated[
+        list[str] | None,
+        typer.Option("--subject", help="Optional subject/genre tag (repeatable)."),
+    ] = None,
+    series: Annotated[str | None, typer.Option("--series", help="Optional series name.")] = None,
+    series_index: Annotated[
+        str | None, typer.Option("--series-index", help="Optional volume/index in series.")
+    ] = None,
+    identifier: Annotated[
+        str | None, typer.Option("--identifier", help="Optional identifier/ISBN.")
+    ] = None,
     margin_top: Annotated[
         float,
         typer.Option("--margin-top", help="Top margin crop ratio [0.0, 0.45)."),
@@ -730,6 +915,52 @@ def pdf2epub_cmd(
         int,
         typer.Option("--quality", "-q", min=1, max=95, help="JPEG quality for illustrations."),
     ] = 85,
+    extract_cover: Annotated[
+        bool,
+        typer.Option(
+            "--cover/--no-cover",
+            help="Automatically detect front-matter artwork (first N pages) as the EPUB cover.",
+        ),
+    ] = True,
+    cover_search_pages: Annotated[
+        int,
+        typer.Option(
+            "--cover-search-pages",
+            min=1,
+            help="Number of initial PDF pages to scan for a cover image (default 5).",
+        ),
+    ] = 5,
+    cover_page: Annotated[
+        int | None,
+        typer.Option(
+            "--cover-page",
+            min=1,
+            help="Explicit 1-based PDF page number to extract as cover (errors if no image).",
+        ),
+    ] = None,
+    cover_image: Annotated[
+        Path | None,
+        typer.Option(
+            "--cover-image",
+            help="External cover image (JPG/PNG/WebP/TIFF/BMP). Sidecar <pdf_stem>.<ext> is "
+            "also detected automatically.",
+        ),
+    ] = None,
+    cover_size: Annotated[
+        str,
+        typer.Option(
+            "--cover-size",
+            help="Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep').",
+        ),
+    ] = DEFAULT_COVER_SIZE,
+    fit_illustrations: Annotated[
+        bool,
+        typer.Option(
+            "--fit-illustrations/--no-fit-illustrations",
+            help="Gently fit near-standard portrait illustrations to full-page ratio; "
+            "horizontal artwork is always preserved uncropped and centered.",
+        ),
+    ] = True,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the conversion report as JSON."),
@@ -747,13 +978,26 @@ def pdf2epub_cmd(
             title=title,
             author=author,
             language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
             margin_top_ratio=margin_top,
             margin_bottom_ratio=margin_bottom,
             min_illustration_area_ratio=min_image_area,
             repeated_image_threshold=repeat_threshold,
             jpeg_quality=quality,
+            extract_cover=extract_cover,
+            cover_size=cover_size,
+            cover_search_pages=cover_search_pages,
+            cover_page=cover_page,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
         )
-    except (ImportError, ValueError) as exc:
+    except (FileNotFoundError, ImportError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=2) from exc
 
@@ -763,6 +1007,113 @@ def pdf2epub_cmd(
         _render_pdf_convert_report(report)
 
     if not report.audit_after.is_valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("metadata")
+def metadata_cmd(
+    epub: Annotated[Path, typer.Argument(help="Path to the EPUB file.")],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination EPUB path when updating (defaults to <name>.meta.epub).",
+        ),
+    ] = None,
+    in_place: Annotated[
+        bool,
+        typer.Option(
+            "--in-place",
+            help="Atomically overwrite the input EPUB when updating metadata.",
+        ),
+    ] = False,
+    title: Annotated[str | None, typer.Option("--title", help="Set book title.")] = None,
+    author: Annotated[str | None, typer.Option("--author", help="Set book author.")] = None,
+    language: Annotated[str | None, typer.Option("--lang", help="Set BCP 47 language.")] = None,
+    publisher: Annotated[str | None, typer.Option("--publisher", help="Set publisher.")] = None,
+    date: Annotated[
+        str | None, typer.Option("--date", help="Set publication date (YYYY-MM-DD).")
+    ] = None,
+    description: Annotated[
+        str | None, typer.Option("--description", help="Set book description/synopsis.")
+    ] = None,
+    subjects: Annotated[
+        list[str] | None,
+        typer.Option("--subject", help="Set subject/genre tag (repeatable; replaces existing)."),
+    ] = None,
+    clear_subjects: Annotated[
+        bool,
+        typer.Option("--clear-subjects", help="Remove all existing subject/genre tags."),
+    ] = False,
+    series: Annotated[str | None, typer.Option("--series", help="Set series name.")] = None,
+    series_index: Annotated[
+        str | None, typer.Option("--series-index", help="Set volume/index in series.")
+    ] = None,
+    identifier: Annotated[
+        str | None, typer.Option("--identifier", help="Set identifier or ISBN.")
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit metadata or update report as JSON."),
+    ] = False,
+) -> None:
+    """View or update EPUB Dublin Core and series metadata (non-destructive by default)."""
+    if not epub.is_file():
+        console.print(f"[red]File not found:[/red] {epub}")
+        raise typer.Exit(code=2)
+
+    has_updates = clear_subjects or any(
+        val is not None
+        for val in (
+            title,
+            author,
+            language,
+            publisher,
+            date,
+            description,
+            subjects,
+            series,
+            series_index,
+            identifier,
+        )
+    )
+
+    if not has_updates:
+        meta = read_epub_metadata(epub)
+        if as_json:
+            typer.echo(json.dumps(meta.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            _render_metadata_table(meta, title=f"EPUB Metadata — {epub.name}")
+        return
+
+    try:
+        report = update_epub_metadata(
+            epub,
+            output_path=output,
+            in_place=in_place,
+            title=title,
+            author=author,
+            language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            clear_subjects=clear_subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        _render_metadata_report(report)
+
+    if report.audit_after is not None and not report.audit_after.is_valid:
         raise typer.Exit(code=1)
 
 

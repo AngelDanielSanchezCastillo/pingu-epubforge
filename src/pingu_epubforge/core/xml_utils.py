@@ -17,16 +17,7 @@ XHTML_NS = "http://www.w3.org/1999/xhtml"
 EPUB_NS = "http://www.idpf.org/2007/ops"
 XLINK_NS = "http://www.w3.org/1999/xlink"
 
-_EXTERNAL_SCHEMES = (
-    "http:",
-    "https:",
-    "mailto:",
-    "tel:",
-    "data:",
-    "javascript:",
-    "ftp:",
-    "urn:",
-)
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 _XML_DECL_RE = re.compile(
     rb"^(?:\xef\xbb\xbf)?\s*<\?xml\b([^?]*)\?>",
@@ -76,6 +67,8 @@ class OpfData:
     manifest_by_id: dict[str, ManifestItem]
     spine_idrefs: list[str]
     toc_id: str | None
+    version: str = "2.0"
+    has_dcterms_modified: bool = False
 
 
 def _strict_parser() -> etree.XMLParser:
@@ -111,11 +104,11 @@ def local_name(tag: object) -> str:
 
 
 def is_external_href(href: str) -> bool:
-    """Return ``True`` if ``href`` points to an external scheme rather than an internal file."""
-    stripped = href.strip().lower()
+    """Return ``True`` if ``href`` uses a URI scheme or protocol-relative URL."""
+    stripped = href.strip()
     if not stripped:
         return False
-    return stripped.startswith(_EXTERNAL_SCHEMES) or stripped.startswith("//")
+    return stripped.startswith("//") or bool(_URI_SCHEME_RE.match(stripped))
 
 
 def resolve_epub_path(base_file: str, href: str) -> tuple[str, str | None]:
@@ -205,6 +198,8 @@ def parse_opf(opf_path: str, opf_bytes: bytes) -> OpfData:
     root = parse_xml(opf_bytes)
     opf_dir = posixpath.dirname(opf_path)
 
+    version = (root.get("version") or "2.0").strip()
+    has_dcterms_modified = False
     title: str | None = None
     author: str | None = None
     language: str | None = None
@@ -221,6 +216,12 @@ def parse_opf(opf_path: str, opf_bytes: bytes) -> OpfData:
             author = elem.text.strip()
         elif tag == "language" and language is None and elem.text:
             language = elem.text.strip()
+        elif (
+            tag == "meta"
+            and (elem.get("property") or "").strip() == "dcterms:modified"
+            and (elem.text or "").strip()
+        ):
+            has_dcterms_modified = True
         elif tag == "item":
             item_id = elem.get("id", "").strip()
             href = elem.get("href", "").strip()
@@ -254,6 +255,8 @@ def parse_opf(opf_path: str, opf_bytes: bytes) -> OpfData:
         manifest_by_id=manifest_by_id,
         spine_idrefs=spine_idrefs,
         toc_id=toc_id,
+        version=version,
+        has_dcterms_modified=has_dcterms_modified,
     )
 
 

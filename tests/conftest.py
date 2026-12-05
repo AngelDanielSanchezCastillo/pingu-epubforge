@@ -97,13 +97,26 @@ def make_dummy_image_bytes(
     return buffer.getvalue()
 
 
-def _render_xhtml(title: str, body_html: str, *, xml_declaration: bool = True) -> bytes:
-    """Render a minimal valid XHTML 1.1 document."""
+def _render_xhtml(
+    title: str,
+    body_html: str,
+    *,
+    xml_declaration: bool = True,
+    epub_version: str = "3.0",
+) -> bytes:
+    """Render a minimal valid XHTML document (HTML5 for EPUB 3, XHTML 1.1 for EPUB 2)."""
     header = '<?xml version="1.0" encoding="utf-8"?>\n' if xml_declaration else ""
+    doctype = (
+        "<!DOCTYPE html>\n"
+        if epub_version.startswith("3")
+        else (
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
+            '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
+        )
+    )
     doc = (
         f"{header}"
-        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
-        '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
+        f"{doctype}"
         '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en">\n'
         "<head>\n"
         f"  <title>{escape(title)}</title>\n"
@@ -138,20 +151,28 @@ def _render_content_opf(
     language: str,
     chapters: Sequence[SyntheticChapter],
     images: Sequence[SyntheticImage],
+    *,
+    epub_version: str = "3.0",
 ) -> bytes:
     """Render OEBPS/content.opf with manifest and spine."""
+    is_epub3 = epub_version.startswith("3")
     manifest_lines = [
         '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
-        '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
-        '    <item id="css" href="styles.css" media-type="text/css"/>',
     ]
+    if is_epub3:
+        manifest_lines.append(
+            '    <item id="nav" href="nav.xhtml" '
+            'media-type="application/xhtml+xml" properties="nav"/>'
+        )
+    manifest_lines.append('    <item id="css" href="styles.css" media-type="text/css"/>')
     spine_lines: list[str] = []
 
     for idx, chapter in enumerate(chapters, start=1):
         item_id = f"ch{idx}"
+        svg_prop = ' properties="svg"' if (is_epub3 and "<svg" in chapter.body_html.lower()) else ""
         manifest_lines.append(
             f'    <item id="{item_id}" href="{escape(chapter.filename)}" '
-            'media-type="application/xhtml+xml"/>'
+            f'media-type="application/xhtml+xml"{svg_prop}/>'
         )
         if chapter.in_spine:
             spine_lines.append(f'    <itemref idref="{item_id}"/>')
@@ -163,17 +184,22 @@ def _render_content_opf(
                 f'media-type="{escape(img.media_type)}"/>'
             )
 
+    modified_line = (
+        '    <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>\n' if is_epub3 else ""
+    )
     manifest_xml = "\n".join(manifest_lines)
     spine_xml = "\n".join(spine_lines)
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">\n'
+        f'<package xmlns="http://www.idpf.org/2007/opf" version="{escape(epub_version)}" '
+        'unique-identifier="BookId">\n'
         '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" '
         'xmlns:opf="http://www.idpf.org/2007/opf">\n'
         f"    <dc:title>{escape(title)}</dc:title>\n"
         f"    <dc:creator>{escape(author)}</dc:creator>\n"
         f"    <dc:language>{escape(language)}</dc:language>\n"
         f'    <dc:identifier id="BookId">{escape(book_id)}</dc:identifier>\n'
+        f"{modified_line}"
         "  </metadata>\n"
         "  <manifest>\n"
         f"{manifest_xml}\n"
@@ -261,6 +287,7 @@ def build_synthetic_epub(
     extra_files: dict[str, bytes] | None = None,
     compress_mimetype: bool = False,
     omit_mimetype: bool = False,
+    epub_version: str = "3.0",
 ) -> Path:
     """Create a synthetic EPUB archive on disk for automated testing.
 
@@ -338,6 +365,7 @@ def build_synthetic_epub(
                 language=language,
                 chapters=resolved_chapters,
                 images=resolved_images,
+                epub_version=epub_version,
             ),
             compress_type=zipfile.ZIP_DEFLATED,
         )
@@ -346,11 +374,12 @@ def build_synthetic_epub(
             _render_toc_ncx(title=title, book_id=book_id, chapters=resolved_chapters),
             compress_type=zipfile.ZIP_DEFLATED,
         )
-        zf.writestr(
-            "OEBPS/nav.xhtml",
-            _render_nav_xhtml(title=title, chapters=resolved_chapters),
-            compress_type=zipfile.ZIP_DEFLATED,
-        )
+        if epub_version.startswith("3"):
+            zf.writestr(
+                "OEBPS/nav.xhtml",
+                _render_nav_xhtml(title=title, chapters=resolved_chapters),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
         zf.writestr("OEBPS/styles.css", css_bytes, compress_type=zipfile.ZIP_DEFLATED)
 
         for chapter in resolved_chapters:
@@ -361,6 +390,7 @@ def build_synthetic_epub(
                     chapter.title,
                     chapter.body_html,
                     xml_declaration=chapter.xml_declaration,
+                    epub_version=epub_version,
                 ),
                 compress_type=zipfile.ZIP_DEFLATED,
             )

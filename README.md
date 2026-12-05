@@ -16,7 +16,7 @@ Designed for independent authors, small creators, and e-reader users who want re
 - **`fix`** — Safe, deterministic structural repair:
   - Normalizes non-ASCII / NFD filenames to collision-safe ASCII and updates all OPF, NCX, NAV, XHTML, and CSS `url(...)` references.
   - Automatically repairs broken `toc.ncx` / `nav.xhtml` targets and misaligned footnote back-links when the anchor ID exists uniquely in another chapter.
-  - Adds explicit `<?xml version="1.0" encoding="utf-8"?>` declarations and optionally strips printed-PDF dot leaders and page numbers (`--clean-toc`).
+  - Adds explicit `<?xml version="1.0" encoding="utf-8"?>` declarations, repairs malformed HTML4 tags, normalizes book covers to the standard `1600x2560` (`1:1.6`) Kindle/Apple Books proportion (configurable via `--cover-size WxH` or `--cover-size keep`), and optionally strips printed-PDF dot leaders (`--clean-toc`).
   - Re-packages non-destructively (`book.fixed.epub` by default) and audits the output automatically.
 - **`compress`** — Smart image optimizer with target-size mode:
   - Inspects PNG alpha channels with Pillow: converts opaque PNGs (RGB or opaque RGBA) to collision-safe JPEGs while preserving genuinely transparent PNGs by default.
@@ -24,9 +24,12 @@ Designed for independent authors, small creators, and e-reader users who want re
 - **`clean`** — Repeated margin/watermark image cleaner:
   - Detects duplicate image payloads by SHA-256 (both repeated copies and single heavily referenced assets), with `--dry-run` preview and `--max-area-ratio` safeguard to protect full-page illustrations.
   - **Anchor-preserving DOM cleanup:** when removing empty wrappers like `<p id="page_12"><img .../></p>`, migrates the `id` attribute to the next sibling (or keeps a lightweight anchor) so `toc.ncx` chapter jumps never break.
-- **`forge`** — One-command pipeline (`clean` → `fix` → `compress`) with atomic output and automatic post-audit.
+- **`metadata`** — View or edit Dublin Core and series metadata (`--title`, `--author`, `--lang`, `--publisher`, `--date`, `--description`, `--subject`, `--series`, `--series-index`, `--identifier`) non-destructively while keeping unspecified fields intact and syncing `toc.ncx` `<docTitle>`.
+- **`forge`** — One-command pipeline (`clean` → `fix` → `compress` + optional metadata overrides) with atomic output and automatic post-audit.
 - **`pdf2epub`** *(optional `[pdf]` extra)* — Geometric PDF → reflowable EPUB converter:
-  - Crops running header/footer margin zones, filters repeated logos and tiny icons, preserves full-page illustrations on dedicated pages, reconstructs wrapped paragraphs, detects chapters, and generates valid EPUB 2 + EPUB 3 navigation.
+  - Flexible cover resolution: supports `--cover-image <file>` (JPG, PNG, WebP, TIFF, BMP, GIF → JPEG), automatic sidecar detection next to the PDF (`manuscript.pdf` + `manuscript.tiff`), explicit `--cover-page N` (validating an image exists on that page), or automatic detection across the first 5 front-matter pages (`--cover-search-pages`), normalized to `1600x2560` (`1:1.6`) or custom `--cover-size` / `keep` / `--no-cover`.
+  - Renders dedicated illustration pages in centered full-page SVG wrappers so facing pages align cleanly in Apple Books & Kindle: gently fits near-standard portrait art (`--fit-illustrations`, opt out via `--no-fit-illustrations`) and keeps horizontal/landscape art uncropped and centered.
+  - Crops running header/footer margin zones, filters repeated logos and tiny icons, reconstructs wrapped paragraphs, detects chapters, and generates valid EPUB 2 + EPUB 3 navigation.
 
 ---
 
@@ -76,8 +79,8 @@ All mutating commands are **non-destructive by default** (writing `<name>.fixed.
 pingu-epubforge inspect book.epub
 pingu-epubforge inspect book.epub --json
 
-# 2. Repair Kindle E999 filename/navigation/encoding issues and clean TOC dot leaders
-pingu-epubforge fix book.epub --clean-toc
+# 2. Repair Kindle E999 filename/navigation/encoding issues, TOC dot leaders, and Word/Calibre indents
+pingu-epubforge fix book.epub --clean-toc --normalize-layout
 
 # 3. Compress opaque PNGs to JPEG and fit under 45 MB (Send to Kindle limit)
 pingu-epubforge compress book.epub --max-mb 45 --max-height 2048
@@ -89,7 +92,11 @@ pingu-epubforge clean book.epub --min-repeats 5
 # 5. All-in-one pipeline: clean + fix + compress
 pingu-epubforge forge book.epub --max-mb 45 --clean-repeated --fix-kindle --clean-toc
 
-# 6. Convert a digitally typeset PDF into a reflowable EPUB (requires [pdf] extra)
+# 6. View or edit EPUB metadata (unspecified fields stay untouched)
+pingu-epubforge metadata book.epub
+pingu-epubforge metadata book.epub --title "Book Title" --author "Author Name" --series "My Series" --series-index 1
+
+# 7. Convert a digitally typeset PDF into a reflowable EPUB (requires [pdf] extra)
 pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Chapter Collection" --author "Author Name" --lang en
 ```
 
@@ -147,7 +154,7 @@ For desktop AI apps without shell access (such as **Claude Desktop**) or any MCP
 
 Use `"pingu-epubforge[mcp]"` instead of `"[all]"` if you only need the EPUB tools without `PyMuPDF`.
 
-Exposed MCP tools: `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, and `convert_pdf_to_epub`.
+Exposed MCP tools: `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, `convert_pdf_to_epub`, `get_epub_metadata`, and `update_epub_metadata`.
 
 ---
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import posixpath
 import re
 import unicodedata
@@ -9,10 +10,20 @@ from collections import defaultdict
 from pathlib import Path
 
 from lxml import etree
+from lxml import html as lxml_html
 
+from pingu_epubforge.core.cover_utils import (
+    DEFAULT_COVER_SIZE,
+    normalize_epub_cover,
+    normalize_epub_illustrations,
+    parse_cover_size,
+    set_epub_cover_from_file,
+)
 from pingu_epubforge.core.epub_io import EpubArchive, is_os_junk, resolve_output_path
+from pingu_epubforge.core.layout_utils import normalize_epub_layout
 from pingu_epubforge.core.models import FixAction, FixReport
 from pingu_epubforge.core.xml_utils import (
+    OPF_NS,
     XLINK_NS,
     clean_toc_label,
     ensure_utf8_xml_declaration,
@@ -303,12 +314,153 @@ def _repair_internal_links(
     return serialize_xml_utf8(root) if changed else doc_bytes
 
 
+def _repair_malformed_xhtml(doc_bytes: bytes) -> tuple[bytes, bool]:
+    """Repair HTML4/malformed XHTML (e.g. unclosed ``<img>``/``<br>``) into valid XHTML.
+
+    Only mutates the document if strict XML parsing fails, and verifies that the
+    repaired output parses cleanly with the strict XML parser.
+    """
+    try:
+        parse_xml(doc_bytes)
+        return doc_bytes, False
+    except etree.XMLSyntaxError:
+        pass
+
+    try:
+        decoded = doc_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = doc_bytes.decode("latin-1")
+
+    # Strip existing XML declaration before HTML5/HTML4 lenient parsing.
+    cleaned_input = re.sub(r"^\s*<\?xml\b[^?]*\?>\s*", "", decoded, count=1, flags=re.IGNORECASE)
+    try:
+        parsed = lxml_html.fromstring(cleaned_input)
+    except etree.LxmlError:
+        return doc_bytes, False
+
+    if local_name(parsed.tag).lower() == "html" and "xmlns" not in parsed.attrib:
+        parsed.set("xmlns", "http://www.w3.org/1999/xhtml")
+
+    repaired = serialize_xml_utf8(parsed)
+    try:
+        parse_xml(repaired)
+    except etree.XMLSyntaxError:
+        return doc_bytes, False
+    return repaired, True
+
+
+def _repair_opf_schema(
+    archive: EpubArchive,
+    opf_path: str | None,
+    actions: list[FixAction],
+) -> None:
+    """Repair EPUB 2 / EPUB 3 OPF schema violations rejected by Send to Kindle.
+
+    - On EPUB 2.0 packages: removes illegal EPUB 3 ``properties`` attributes on ``<item>``.
+    - On EPUB 3.x packages: ensures ``<meta property="dcterms:modified">`` exists and
+      ensures XHTML manifest items containing inline ``<svg>`` declare ``properties="svg"``.
+    """
+    if not opf_path or opf_path not in archive.files:
+        return
+    root = parse_xml_lenient(archive.files[opf_path])
+    if root is None:
+        return
+
+    version = (root.get("version") or "2.0").strip()
+    changed = False
+
+    if version.startswith("2"):
+        removed_props = 0
+        for elem in root.iter():
+            if local_name(elem.tag) == "item" and "properties" in elem.attrib:
+                del elem.attrib["properties"]
+                removed_props += 1
+                changed = True
+        if removed_props > 0:
+            actions.append(
+                FixAction(
+                    kind="repair_opf_schema",
+                    description=(
+                        f"Removed EPUB 3-only properties attribute from {removed_props} "
+                        f"EPUB 2.0 manifest item(s) in '{opf_path}'."
+                    ),
+                    source=opf_path,
+                )
+            )
+    elif version.startswith("3"):
+        metadata_elem: etree._Element | None = None
+        has_modified = False
+        svg_props_added = 0
+
+        for elem in root.iter():
+            tag = local_name(elem.tag)
+            if tag == "metadata" and metadata_elem is None:
+                metadata_elem = elem
+            elif (
+                tag == "meta"
+                and (elem.get("property") or "").strip() == "dcterms:modified"
+                and (elem.text or "").strip()
+            ):
+                has_modified = True
+            elif tag == "item":
+                mtype = (elem.get("media-type") or "").strip()
+                href = (elem.get("href") or "").strip()
+                if not href or not is_xhtml_media_type(mtype, href):
+                    continue
+                full_path, _ = resolve_epub_path(opf_path, href)
+                payload = archive.files.get(full_path)
+                if payload is not None and b"<svg" in payload.lower():
+                    props = (elem.get("properties") or "").split()
+                    if "svg" not in props:
+                        props.append("svg")
+                        elem.set("properties", " ".join(props))
+                        svg_props_added += 1
+                        changed = True
+
+        if not has_modified and metadata_elem is not None:
+            ns = (
+                metadata_elem.tag.split("}", 1)[0][1:]
+                if isinstance(metadata_elem.tag, str) and metadata_elem.tag.startswith("{")
+                else OPF_NS
+            )
+            mod_el = etree.SubElement(metadata_elem, f"{{{ns}}}meta")
+            mod_el.set("property", "dcterms:modified")
+            mod_el.text = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            changed = True
+            actions.append(
+                FixAction(
+                    kind="repair_opf_schema",
+                    description=f"Added missing EPUB 3 dcterms:modified timestamp to '{opf_path}'.",
+                    source=opf_path,
+                )
+            )
+
+        if svg_props_added > 0:
+            actions.append(
+                FixAction(
+                    kind="repair_opf_schema",
+                    description=(
+                        f'Added properties="svg" to {svg_props_added} EPUB 3 manifest item(s) '
+                        f"in '{opf_path}'."
+                    ),
+                    source=opf_path,
+                )
+            )
+
+    if changed:
+        archive.files[opf_path] = serialize_xml_utf8(root)
+
+
 def fix_epub(
     input_path: Path | str,
     output_path: Path | str | None = None,
     *,
     in_place: bool = False,
     clean_toc: bool = False,
+    cover_size: str | None = DEFAULT_COVER_SIZE,
+    cover_image: Path | str | None = None,
+    fit_illustrations: bool = True,
+    normalize_layout: bool = False,
 ) -> FixReport:
     """Apply safe, deterministic Kindle-compatibility repairs to an EPUB archive.
 
@@ -332,6 +484,7 @@ def fix_epub(
     Returns:
         A :class:`FixReport` detailing actions applied and before/after audits.
     """
+    parse_cover_size(cover_size)
     src = Path(input_path)
     dest = resolve_output_path(
         src,
@@ -454,11 +607,21 @@ def fix_epub(
             elif lower.endswith(".ncx") and ncx_member is None:
                 ncx_member = member
 
-    # 5. Ensure UTF-8 XML declaration on all XHTML documents and index all anchor IDs
+    # 5. Repair malformed XHTML, ensure UTF-8 XML declaration, and index all anchor IDs
     ids_by_file: dict[str, set[str]] = {}
     id_locations: dict[str, list[str]] = defaultdict(list)
 
     for member in xhtml_members:
+        repaired_xml, xml_fixed = _repair_malformed_xhtml(archive.files[member])
+        if xml_fixed:
+            archive.files[member] = repaired_xml
+            actions.append(
+                FixAction(
+                    kind="repair_malformed_xhtml",
+                    description=f"Repaired malformed HTML/XHTML markup in '{member}'.",
+                    source=member,
+                )
+            )
         updated_bytes, changed = ensure_utf8_xml_declaration(archive.files[member])
         if changed:
             archive.files[member] = updated_bytes
@@ -513,7 +676,66 @@ def fix_epub(
             actions=actions,
         )
 
-    # 8. Write standards-compliant EPUB and run post-fix audit
+    # 8. Replace or normalize cover aspect ratio & ensure EPUB 2 + EPUB 3 cover declarations
+    if cover_image is not None:
+        cover_modified, cover_path, cover_dims = set_epub_cover_from_file(
+            archive,
+            opf_path,
+            cover_image,
+            cover_size=cover_size,
+        )
+    else:
+        cover_modified, cover_path, cover_dims = normalize_epub_cover(
+            archive,
+            opf_path,
+            cover_size=cover_size,
+        )
+    if cover_modified and cover_path is not None:
+        dims_note = f" ({cover_dims[0]}x{cover_dims[1]})" if cover_dims else ""
+        actions.append(
+            FixAction(
+                kind="normalize_cover",
+                description=f"Normalized cover and OPF metadata for '{cover_path}'{dims_note}.",
+                source=cover_path,
+            )
+        )
+
+    # 9. Center standalone full-page illustrations and optionally fit portrait ratios
+    centered_count, fitted_count = normalize_epub_illustrations(
+        archive,
+        opf_path,
+        cover_size=cover_size,
+        fit_portrait=fit_illustrations,
+    )
+    if centered_count > 0:
+        actions.append(
+            FixAction(
+                kind="align_illustrations",
+                description=(
+                    f"Centered {centered_count} standalone illustration(s) "
+                    f"({fitted_count} portrait fitted to standard ratio)."
+                ),
+            )
+        )
+
+    # 10. Optional CSS layout normalization (Word/Calibre CSS-table dialogues & giant indents)
+    if normalize_layout:
+        css_files_mod, rules_mod = normalize_epub_layout(archive)
+        if rules_mod > 0:
+            actions.append(
+                FixAction(
+                    kind="normalize_layout",
+                    description=(
+                        f"Normalized {rules_mod} CSS layout rule(s) across "
+                        f"{css_files_mod} stylesheet(s)."
+                    ),
+                )
+            )
+
+    # 11. Repair EPUB 2/3 OPF schema compliance (properties / dcterms:modified / svg)
+    _repair_opf_schema(archive, opf_path, actions)
+
+    # 12. Write standards-compliant EPUB and run post-fix audit
     archive.write(dest, strip_os_junk=True)
     audit_after = audit_epub(dest)
 

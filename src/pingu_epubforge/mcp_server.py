@@ -11,11 +11,13 @@ import importlib
 from typing import Any
 
 from pingu_epubforge.__version__ import __version__
+from pingu_epubforge.core.cover_utils import DEFAULT_COVER_SIZE
 from pingu_epubforge.tools.auditor import audit_epub
 from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.forge import forge_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.metadata import read_epub_metadata, update_epub_metadata
 from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 _SERVER_INSTRUCTIONS = (
@@ -84,6 +86,10 @@ def create_mcp_server() -> Any:
         output_path: str | None = None,
         in_place: bool = False,
         clean_toc: bool = False,
+        cover_size: str = DEFAULT_COVER_SIZE,
+        cover_image: str | None = None,
+        fit_illustrations: bool = True,
+        normalize_layout: bool = False,
     ) -> dict[str, Any]:
         """Repair Kindle E999 structural and navigation defects non-destructively by default."""
         return fix_epub(
@@ -91,6 +97,10 @@ def create_mcp_server() -> Any:
             output_path=output_path,
             in_place=in_place,
             clean_toc=clean_toc,
+            cover_size=cover_size,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
+            normalize_layout=normalize_layout,
         ).to_dict()
 
     def compress_epub_tool(
@@ -103,6 +113,7 @@ def create_mcp_server() -> Any:
         max_mb: float | None = None,
         min_quality: int = 65,
         flatten_alpha: bool = False,
+        cover_size: str = DEFAULT_COVER_SIZE,
     ) -> dict[str, Any]:
         """Optimize PNG/JPEG assets inside an EPUB and optionally target a maximum size."""
         return compress_epub(
@@ -115,6 +126,7 @@ def create_mcp_server() -> Any:
             max_mb=max_mb,
             min_quality=min_quality,
             keep_transparent_png=not flatten_alpha,
+            cover_size=cover_size,
         ).to_dict()
 
     def clean_epub_tool(
@@ -155,6 +167,20 @@ def create_mcp_server() -> Any:
         max_width: int | None = None,
         max_height: int | None = None,
         flatten_alpha: bool = False,
+        cover_size: str = DEFAULT_COVER_SIZE,
+        cover_image: str | None = None,
+        fit_illustrations: bool = True,
+        normalize_layout: bool = False,
+        title: str | None = None,
+        author: str | None = None,
+        language: str | None = None,
+        publisher: str | None = None,
+        date: str | None = None,
+        description: str | None = None,
+        subjects: list[str] | None = None,
+        identifier: str | None = None,
+        series: str | None = None,
+        series_index: str | None = None,
     ) -> dict[str, Any]:
         """Run clean -> fix -> compress in one safe, audited pipeline."""
         return forge_epub(
@@ -173,6 +199,20 @@ def create_mcp_server() -> Any:
             max_height=max_height,
             max_mb=max_mb,
             keep_transparent_png=not flatten_alpha,
+            cover_size=cover_size,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
+            normalize_layout=normalize_layout,
+            title=title,
+            author=author,
+            language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
         ).to_dict()
 
     def convert_pdf_to_epub_tool(
@@ -181,11 +221,24 @@ def create_mcp_server() -> Any:
         title: str | None = None,
         author: str | None = None,
         language: str = "en",
+        publisher: str | None = None,
+        date: str | None = None,
+        description: str | None = None,
+        subjects: list[str] | None = None,
+        identifier: str | None = None,
+        series: str | None = None,
+        series_index: str | None = None,
         margin_top_ratio: float = 0.07,
         margin_bottom_ratio: float = 0.07,
         min_illustration_area_ratio: float = 0.15,
         repeated_image_threshold: int = 3,
         jpeg_quality: int = 85,
+        extract_cover: bool = True,
+        cover_size: str = DEFAULT_COVER_SIZE,
+        cover_search_pages: int = 5,
+        cover_page: int | None = None,
+        cover_image: str | None = None,
+        fit_illustrations: bool = True,
     ) -> dict[str, Any]:
         """Convert a digitally typeset PDF into a validated reflowable EPUB."""
         return pdf_to_epub(
@@ -194,11 +247,62 @@ def create_mcp_server() -> Any:
             title=title,
             author=author,
             language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
             margin_top_ratio=margin_top_ratio,
             margin_bottom_ratio=margin_bottom_ratio,
             min_illustration_area_ratio=min_illustration_area_ratio,
             repeated_image_threshold=repeated_image_threshold,
             jpeg_quality=jpeg_quality,
+            extract_cover=extract_cover,
+            cover_size=cover_size,
+            cover_search_pages=cover_search_pages,
+            cover_page=cover_page,
+            cover_image=cover_image,
+            fit_illustrations=fit_illustrations,
+        ).to_dict()
+
+    def get_epub_metadata_tool(epub_path: str) -> dict[str, Any]:
+        """Read Dublin Core and series metadata from an EPUB file."""
+        return read_epub_metadata(epub_path).to_dict()
+
+    def update_epub_metadata_tool(
+        input_path: str,
+        output_path: str | None = None,
+        in_place: bool = False,
+        title: str | None = None,
+        author: str | None = None,
+        language: str | None = None,
+        publisher: str | None = None,
+        date: str | None = None,
+        description: str | None = None,
+        subjects: list[str] | None = None,
+        clear_subjects: bool = False,
+        identifier: str | None = None,
+        series: str | None = None,
+        series_index: str | None = None,
+    ) -> dict[str, Any]:
+        """Update selected EPUB metadata fields non-destructively while keeping others intact."""
+        return update_epub_metadata(
+            input_path,
+            output_path=output_path,
+            in_place=in_place,
+            title=title,
+            author=author,
+            language=language,
+            publisher=publisher,
+            date=date,
+            description=description,
+            subjects=subjects,
+            clear_subjects=clear_subjects,
+            identifier=identifier,
+            series=series,
+            series_index=series_index,
         ).to_dict()
 
     server.tool(
@@ -261,6 +365,24 @@ def create_mcp_server() -> Any:
         ),
         annotations=transform_ann,
     )(convert_pdf_to_epub_tool)
+    server.tool(
+        name="get_epub_metadata",
+        title="Read EPUB Metadata",
+        description=(
+            "Read Dublin Core and series metadata (title, author, language, publisher, date, "
+            "description, subjects, identifier, series, series_index) from an EPUB file."
+        ),
+        annotations=readonly_ann,
+    )(get_epub_metadata_tool)
+    server.tool(
+        name="update_epub_metadata",
+        title="Update EPUB Metadata",
+        description=(
+            "Update selected Dublin Core and series metadata fields in an EPUB non-destructively "
+            "(leaving unspecified fields untouched), syncing toc.ncx docTitle and post-auditing."
+        ),
+        annotations=transform_ann,
+    )(update_epub_metadata_tool)
 
     return server
 

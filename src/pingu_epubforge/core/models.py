@@ -350,6 +350,8 @@ class PdfConvertReport:
     images_discarded_small: int
     output_bytes: int
     audit_after: AuditReport
+    has_cover: bool = False
+    cover_dimensions: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the PDF conversion report to a JSON-friendly dictionary."""
@@ -362,9 +364,54 @@ class PdfConvertReport:
             "page_count": self.page_count,
             "chapter_count": self.chapter_count,
             "paragraph_count": self.paragraph_count,
+            "has_cover": self.has_cover,
+            "cover_dimensions": list(self.cover_dimensions) if self.cover_dimensions else None,
             "illustrations_kept": self.illustrations_kept,
             "images_discarded_repeated": self.images_discarded_repeated,
             "images_discarded_small": self.images_discarded_small,
             "output_bytes": self.output_bytes,
             "audit_after": self.audit_after.to_dict(),
+        }
+
+
+@dataclass
+class EpubMetadata:
+    """Dublin Core and series metadata extracted from an EPUB ``content.opf``."""
+
+    title: str | None = None
+    author: str | None = None
+    language: str | None = None
+    publisher: str | None = None
+    date: str | None = None
+    description: str | None = None
+    subjects: list[str] = field(default_factory=list)
+    identifier: str | None = None
+    series: str | None = None
+    series_index: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize metadata to a JSON-friendly dictionary."""
+        return asdict(self)
+
+
+@dataclass
+class MetadataReport:
+    """Result of reading or updating EPUB metadata."""
+
+    input_path: str
+    output_path: str | None
+    updated_fields: list[str]
+    metadata_before: EpubMetadata
+    metadata_after: EpubMetadata
+    audit_after: AuditReport | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the metadata report to a JSON-friendly dictionary."""
+        return {
+            "input_path": self.input_path,
+            "output_path": self.output_path,
+            "updated_fields": list(self.updated_fields),
+            "metadata_before": self.metadata_before.to_dict(),
+            "metadata_after": self.metadata_after.to_dict(),
+            "audit_after": self.audit_after.to_dict() if self.audit_after is not None else None,
         }

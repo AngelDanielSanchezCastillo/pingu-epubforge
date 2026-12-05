@@ -110,3 +110,33 @@ def test_fix_epub_in_place_overwrites_source(epub_with_kindle_issues: Path) -> N
     assert Path(report.output_path) == epub_with_kindle_issues
     assert report.audit_after.is_valid is True
     assert report.audit_after.warnings == []
+
+
+def test_fix_epub_repairs_malformed_html4_unclosed_img_and_custom_uri_schemes(
+    epub_builder: Callable[..., Path],
+    tmp_path: Path,
+) -> None:
+    """fix_epub converts unclosed HTML4 tags to valid XHTML and ignores custom URI schemes."""
+    img_bytes = make_dummy_image_bytes(60, 60, (90, 110, 130))
+    chapters = [
+        SyntheticChapter(
+            filename="ch1.xhtml",
+            title="Chapter 1",
+            body_html=(
+                "<h1>Chapter 1</h1>\n"
+                '<div class="pic"><img src="images/pic.png" alt="Pic"></div>\n'
+                '<p>External custom scheme <a href="customapp:profile/12345">Link</a>.</p>'
+            ),
+        )
+    ]
+    epub_path = epub_builder(
+        tmp_path / "malformed_html4.epub",
+        chapters=chapters,
+        images=[SyntheticImage(filename="images/pic.png", data=img_bytes)],
+    )
+    report = fix_epub(epub_path, output_path=tmp_path / "repaired_html4.epub")
+
+    assert any(i.code == "XML_MALFORMED" for i in report.audit_before.errors)
+    assert any(a.kind == "repair_malformed_xhtml" for a in report.actions)
+    assert report.audit_after.is_valid is True
+    assert report.audit_after.errors == []

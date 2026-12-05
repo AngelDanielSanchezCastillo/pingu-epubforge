@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
+from pingu_epubforge.core.cover_utils import DEFAULT_COVER_SIZE, parse_cover_size
 from pingu_epubforge.core.epub_io import EpubArchive, resolve_output_path
 from pingu_epubforge.core.models import (
     CleanReport,
@@ -18,6 +20,7 @@ from pingu_epubforge.tools.auditor import audit_epub
 from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
 from pingu_epubforge.tools.kindle_fixer import fix_epub
+from pingu_epubforge.tools.metadata import update_epub_metadata
 
 
 def _atomic_copy(src: Path, dest: Path) -> int:
@@ -57,6 +60,20 @@ def forge_epub(
     max_height: int | None = None,
     max_mb: float | None = None,
     keep_transparent_png: bool = True,
+    cover_size: str | None = DEFAULT_COVER_SIZE,
+    cover_image: Path | str | None = None,
+    fit_illustrations: bool = True,
+    normalize_layout: bool = False,
+    title: str | None = None,
+    author: str | None = None,
+    language: str | None = None,
+    publisher: str | None = None,
+    date: str | None = None,
+    description: str | None = None,
+    subjects: Sequence[str] | None = None,
+    identifier: str | None = None,
+    series: str | None = None,
+    series_index: str | None = None,
 ) -> ForgeReport:
     """Run an ordered, non-destructive EPUB optimization pipeline.
 
@@ -73,6 +90,7 @@ def forge_epub(
     ``<stem>.forged.epub`` unless ``in_place=True``) and verified with
     :func:`audit_epub`.
     """
+    parse_cover_size(cover_size)
     src = Path(input_path)
     if not src.is_file():
         raise FileNotFoundError(f"EPUB file not found: {src}")
@@ -114,6 +132,10 @@ def forge_epub(
                 current,
                 output_path=stage_fix,
                 clean_toc=clean_toc,
+                cover_size="keep" if (should_compress and cover_image is None) else cover_size,
+                cover_image=cover_image,
+                fit_illustrations=fit_illustrations,
+                normalize_layout=normalize_layout,
             )
             current = stage_fix
 
@@ -128,8 +150,42 @@ def forge_epub(
                 max_mb=max_mb,
                 min_quality=min_quality,
                 keep_transparent_png=keep_transparent_png,
+                cover_size=cover_size,
             )
             current = stage_compress
+
+        has_meta_overrides = any(
+            v is not None
+            for v in (
+                title,
+                author,
+                language,
+                publisher,
+                date,
+                description,
+                subjects,
+                identifier,
+                series,
+                series_index,
+            )
+        )
+        if has_meta_overrides:
+            stage_meta = work_dir / "stage_4_meta.epub"
+            update_epub_metadata(
+                current,
+                output_path=stage_meta,
+                title=title,
+                author=author,
+                language=language,
+                publisher=publisher,
+                date=date,
+                description=description,
+                subjects=subjects,
+                identifier=identifier,
+                series=series,
+                series_index=series_index,
+            )
+            current = stage_meta
 
         if current == src:
             # No stage ran: still re-package cleanly per EPUB container rules.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import posixpath
+import re
 import unicodedata
 import zipfile
 from collections import defaultdict
@@ -39,6 +40,7 @@ from pingu_epubforge.core.xml_utils import (
 )
 
 _FOOTNOTE_PREFIXES = ("back_note", "backnote", "fn", "ftn", "note", "footnote")
+_EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _image_has_real_transparency(image: Image.Image) -> bool:
@@ -450,11 +452,52 @@ def audit_epub(epub_path: Path | str) -> AuditReport:
             media=media,
         )
 
-    # 1. Manifest checks (exact existence + Unicode NFC/NFD mismatch detection)
+    # 1. Manifest checks (exact existence, Unicode NFC/NFD mismatch, EPUB 2/3 schema rules)
     manifested_actual_paths: set[str] = set()
     xhtml_members: list[str] = []
+    manifest_item_by_actual: dict[str, str | None] = {}
+    is_epub2 = opf_data.version.startswith("2")
+    is_epub3 = opf_data.version.startswith("3")
+
+    if opf_data.author and _EMAIL_ADDRESS_RE.match(opf_data.author.strip()):
+        issues.append(
+            Issue(
+                code="CREATOR_EMAIL_ADDRESS",
+                severity=Severity.WARNING,
+                message=(
+                    f"<dc:creator> looks like a raw email address ('{opf_data.author}'), "
+                    "which can cause Amazon Send to Kindle to filter or reject the EPUB."
+                ),
+                location=opf_data.opf_path,
+            )
+        )
+
+    if is_epub3 and not opf_data.has_dcterms_modified:
+        issues.append(
+            Issue(
+                code="EPUB3_MISSING_MODIFIED",
+                severity=Severity.WARNING,
+                message=(
+                    "EPUB 3 package is missing required "
+                    '<meta property="dcterms:modified"> timestamp.'
+                ),
+                location=opf_data.opf_path,
+            )
+        )
 
     for item in opf_data.manifest:
+        if is_epub2 and item.properties:
+            issues.append(
+                Issue(
+                    code="EPUB2_INVALID_PROPERTIES",
+                    severity=Severity.ERROR,
+                    message=(
+                        f"OPF 2.0 manifest item '{item.id}' uses EPUB 3-only attribute "
+                        f'properties="{item.properties}" (rejected by Send to Kindle / EPUBCheck).'
+                    ),
+                    location=opf_data.opf_path,
+                )
+            )
         actual_member, unicode_mismatch = _resolve_existing_member(
             item.full_path, archive.files, nfc_index
         )
@@ -473,6 +516,7 @@ def audit_epub(epub_path: Path | str) -> AuditReport:
             continue
 
         manifested_actual_paths.add(actual_member)
+        manifest_item_by_actual[actual_member] = item.properties
         if unicode_mismatch:
             issues.append(
                 Issue(
@@ -550,6 +594,20 @@ def audit_epub(epub_path: Path | str) -> AuditReport:
                     location=member,
                 )
             )
+        if is_epub3:
+            item_props = (manifest_item_by_actual.get(member) or "").split()
+            if b"<svg" in payload.lower() and "svg" not in item_props:
+                issues.append(
+                    Issue(
+                        code="EPUB3_MISSING_SVG_PROPERTY",
+                        severity=Severity.WARNING,
+                        message=(
+                            f"EPUB 3 XHTML document '{member}' contains inline <svg> "
+                            'without properties="svg" in the OPF manifest.'
+                        ),
+                        location=opf_data.opf_path,
+                    )
+                )
         doc_ids = extract_element_ids(payload)
         ids_by_file[member] = doc_ids
         for elem_id in doc_ids:

@@ -47,7 +47,7 @@ Note: `inspect` exits with code `1` when `is_valid` is `false` (this is expected
 pingu-epubforge fix book.epub --clean-toc --json
 ```
 
-Use when `inspect` reports Unicode NFD/non-ASCII filenames, broken `toc.ncx` / `nav.xhtml` targets, misaligned footnote back-links, missing UTF-8 XML declarations, OS junk, or dot-leader page numbers in the TOC.
+Use when `inspect` reports Unicode NFD/non-ASCII filenames, broken `toc.ncx` / `nav.xhtml` targets, misaligned footnote back-links, missing UTF-8 XML declarations, EPUB 2/3 OPF schema mismatches (`EPUB2_INVALID_PROPERTIES`, `EPUB3_MISSING_MODIFIED`, `EPUB3_MISSING_SVG_PROPERTY`), OS junk, or dot-leader page numbers in the TOC. Add `--normalize-layout` when Word/Calibre exports cause huge whole-paragraph dialogue indents (`display: table` + left padding) or double line spacing.
 
 ### 3. Reduce File Size (`compress`)
 
@@ -86,7 +86,17 @@ pingu-epubforge forge book.epub --max-mb 45 --clean-repeated --fix-kindle --clea
 
 Runs `clean` → `fix` → `compress` in an isolated temporary workspace, writes `<name>.forged.epub` atomically, and audits the final archive.
 
-### 6. Convert a Typeset PDF to Reflowable EPUB (`pdf2epub`)
+### 6. Inspect or Edit Metadata (`metadata`)
+
+```bash
+# Read current metadata without modifying the EPUB
+pingu-epubforge metadata book.epub --json
+
+# Update selected fields (unspecified fields remain untouched)
+pingu-epubforge metadata book.epub --title "Book Title" --author "Author Name" --series "My Series" --series-index 1 --lang en --json
+```
+
+### 7. Convert a Typeset PDF to Reflowable EPUB (`pdf2epub`)
 
 Requires the optional `[pdf]` extra (`pymupdf`):
 
@@ -96,6 +106,7 @@ pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Book Title" --auth
 
 - Adjust `--margin-top` / `--margin-bottom` (defaults `0.07`) if running headers or page numbers remain.
 - Adjust `--min-image-area` (default `0.15`) or `--repeat-threshold` (default `3`) if illustrations are over- or under-filtered.
+- Cover resolution priority: `--cover-image <file>` (JPG/PNG/WebP/TIFF/BMP → JPEG) → `--cover-page N` (1-based page; errors if page has no image) → automatic sidecar image with the same filename next to the PDF (e.g. `book.pdf` + `book.tiff`) → auto-detect within the first 5 pages (`--cover-search-pages`). Normalized to `1600x2560` (`1:1.6`) by default; override with `--cover-size WxH` / `apple` / `keep` or `--no-cover`. Dedicated illustration pages are centered in full-page SVG wrappers (`--fit-illustrations`, opt out with `--no-fit-illustrations`) while horizontal artwork is never cropped.
 
 ## Reporting Results to the User
 

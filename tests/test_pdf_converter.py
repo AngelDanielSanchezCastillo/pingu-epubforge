@@ -109,3 +109,45 @@ def test_pdf_to_epub_missing_pymupdf_raises_helpful_import_error(
 
     with pytest.raises(ImportError, match=r"pingu-epubforge\[pdf\]"):
         pdf_to_epub(synthetic_novel_pdf)
+
+
+def test_pdf_to_epub_mid_chapter_illustration_does_not_duplicate_toc(
+    tmp_path: Path,
+) -> None:
+    """Mid-chapter illustrations keep reading order without adding duplicate TOC entries."""
+    from conftest import make_dummy_image_bytes
+
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "mid_illus.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Illustration Flow Test", "author": "Example Author"})
+
+    illus = make_dummy_image_bytes(420, 620, (50, 100, 150))
+
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 110), "Chapter 1: Journey", fontsize=18)
+    p1.insert_text(
+        (72, 160), "Part of the prose starts with the word Part in normal body.", fontsize=11
+    )
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_image(pymupdf.Rect(60, 80, 535, 760), stream=illus)
+
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text((72, 120), "Continuation after illustration stays in Chapter 1.", fontsize=11)
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "mid_illus.epub"
+    report = pdf_to_epub(pdf_path, output_path=out_epub)
+
+    assert report.chapter_count == 1
+    assert report.illustrations_kept == 1
+    assert report.audit_after.is_valid is True
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ncx = zf.read("OEBPS/toc.ncx").decode("utf-8")
+        assert ncx.count("<navPoint ") == 1
+        assert "Chapter 1: Journey" in ncx
+        assert "Part of the prose" not in ncx
