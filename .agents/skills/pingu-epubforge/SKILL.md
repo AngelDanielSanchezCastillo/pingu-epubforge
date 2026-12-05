@@ -106,7 +106,7 @@ pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Book Title" --auth
 
 - Adjust `--margin-top` / `--margin-bottom` (defaults `0.07`) if running headers or page numbers remain.
 - Adjust `--min-image-area` (default `0.15`) or `--repeat-threshold` (default `3`) if illustrations are over- or under-filtered.
-- Cover resolution priority: `--cover-image <file>` (JPG/PNG/WebP/TIFF/BMP → JPEG) → `--cover-page N` (1-based page; errors if page has no image) → automatic sidecar image with the same filename next to the PDF (e.g. `book.pdf` + `book.tiff`) → auto-detect within the first 5 pages (`--cover-search-pages`). Normalized to `1600x2560` (`1:1.6`) by default; override with `--cover-size WxH` / `apple` / `keep` or `--no-cover`. Dedicated illustration pages are centered in full-page SVG wrappers (`--fit-illustrations`, opt out with `--no-fit-illustrations`) while horizontal artwork is never cropped.
+- Cover resolution priority: `--cover-image <file>` (JPG/PNG/WebP/TIFF/BMP → JPEG) → `--cover-page N` (optional `--cover-image-index K` when a page holds multiple visible images; errors if none) → automatic sidecar image with the same filename next to the PDF (e.g. `book.pdf` + `book.tiff`) → auto-detect within the first 5 pages (`--cover-search-pages`, automatically ignoring off-page pasteboard images and preferring portrait artwork). Normalized to `1600x2560` (`1:1.6`) by default; override with `--cover-size WxH` / `apple` / `keep` or `--no-cover`. Dedicated illustration pages are centered in full-page SVG wrappers (`--fit-illustrations`, opt out with `--no-fit-illustrations`) while horizontal artwork is never cropped.
 
 ## Reporting Results to the User
 

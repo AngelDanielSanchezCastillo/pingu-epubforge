@@ -423,3 +423,90 @@ def test_pdf_sidecar_tiff_cover_and_explicit_cover_page_validation(tmp_path: Pat
     # 4. Out-of-range cover_page raises ValueError
     with pytest.raises(ValueError, match="out of range"):
         pdf_to_epub(pdf_path, output_path=tmp_path / "bad_p9.epub", cover_page=9)
+
+
+def test_pdf_ignores_offpage_pasteboard_image_and_prefers_portrait_or_index(
+    tmp_path: Path,
+) -> None:
+    """Off-page pasteboard images are ignored; portrait cover is preferred; index works."""
+    pymupdf = pytest.importorskip("pymupdf")
+
+    pdf_path = tmp_path / "pasteboard_cover.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Pasteboard Book", "author": "Example Author"})
+
+    # Distinct colors so we can assert WHICH image became the cover
+    portrait_cover = Image.new("RGB", (600, 900), (220, 30, 30))
+    buf_port = io.BytesIO()
+    portrait_cover.save(buf_port, format="PNG")
+
+    offpage_landscape = Image.new("RGB", (1400, 900), (30, 30, 220))
+    buf_land = io.BytesIO()
+    offpage_landscape.save(buf_land, format="PNG")
+
+    # Page 1: visible portrait cover (red) + completely off-canvas horizontal image (blue)
+    p1 = doc.new_page(width=420, height=580)
+    p1.insert_image(pymupdf.Rect(0, 0, 420, 580), stream=buf_port.getvalue())
+    p1.insert_image(pymupdf.Rect(700, -50, 1450, 480), stream=buf_land.getvalue())
+
+    # Page 2: two visible images — horizontal banner on top (blue), portrait below (green)
+    portrait_green = Image.new("RGB", (500, 750), (30, 200, 30))
+    buf_green = io.BytesIO()
+    portrait_green.save(buf_green, format="PNG")
+
+    p2 = doc.new_page(width=500, height=800)
+    p2.insert_image(pymupdf.Rect(20, 20, 480, 320), stream=buf_land.getvalue())
+    p2.insert_image(pymupdf.Rect(50, 340, 450, 780), stream=buf_green.getvalue())
+
+    # Page 3: story text
+    p3 = doc.new_page(width=500, height=800)
+    p3.insert_text((72, 110), "Chapter 1: Beginning", fontsize=18)
+    p3.insert_text((72, 160), "Lorem ipsum dolor sit amet.", fontsize=11)
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. Auto-detect ignores off-page blue image on page 1 and picks the red portrait cover
+    rep_auto = pdf_to_epub(pdf_path, output_path=tmp_path / "auto_clipped.epub")
+    assert rep_auto.has_cover is True
+    assert rep_auto.audit_after.is_valid is True
+    # Only the 2 visible images on page 2 remain as illustrations (off-page blue is skipped!)
+    assert rep_auto.illustrations_kept == 2
+    with (
+        zipfile.ZipFile(rep_auto.output_path, "r") as zf,
+        Image.open(io.BytesIO(zf.read("OEBPS/images/cover.jpg"))) as cov,
+    ):
+        px = cov.getpixel((cov.width // 2, cov.height // 2))
+        assert isinstance(px, tuple) and px[0] > 180 and px[2] < 80
+
+    # 2. cover_page=2 (auto) prefers the visible portrait (green) over horizontal (blue)
+    rep_p2_auto = pdf_to_epub(pdf_path, output_path=tmp_path / "p2_auto.epub", cover_page=2)
+    with (
+        zipfile.ZipFile(rep_p2_auto.output_path, "r") as zf,
+        Image.open(io.BytesIO(zf.read("OEBPS/images/cover.jpg"))) as cov,
+    ):
+        px = cov.getpixel((cov.width // 2, cov.height // 2))
+        assert isinstance(px, tuple) and px[1] > 150 and px[2] < 80
+
+    # 3. cover_page=2 + cover_image_index=1 explicitly picks the 1st visible image (blue)
+    rep_p2_idx1 = pdf_to_epub(
+        pdf_path,
+        output_path=tmp_path / "p2_idx1.epub",
+        cover_page=2,
+        cover_image_index=1,
+    )
+    with (
+        zipfile.ZipFile(rep_p2_idx1.output_path, "r") as zf,
+        Image.open(io.BytesIO(zf.read("OEBPS/images/cover.jpg"))) as cov,
+    ):
+        px = cov.getpixel((cov.width // 2, cov.height // 2))
+        assert isinstance(px, tuple) and px[2] > 180 and px[0] < 80
+
+    # 4. Out-of-range cover_image_index raises clear ValueError
+    with pytest.raises(ValueError, match="out of range"):
+        pdf_to_epub(
+            pdf_path,
+            output_path=tmp_path / "p2_bad_idx.epub",
+            cover_page=2,
+            cover_image_index=5,
+        )

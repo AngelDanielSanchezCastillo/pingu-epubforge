@@ -135,6 +135,15 @@ class _ImagePlacement:
     area_ratio: float
     y0: float
     raw_bytes: bytes
+    pixel_width: int = 0
+    pixel_height: int = 0
+
+
+def _cover_candidate_score(plc: _ImagePlacement) -> tuple[int, float, float]:
+    """Score a cover candidate: prefer visible portrait artwork (~1:1.6) over landscape."""
+    is_portrait = 1 if (plc.pixel_height > plc.pixel_width and plc.area_ratio >= 0.20) else 0
+    ratio = plc.pixel_height / max(1, plc.pixel_width)
+    return (is_portrait, round(plc.area_ratio, 2), -abs(ratio - 1.6))
 
 
 @dataclass
@@ -314,9 +323,11 @@ def _extract_page_lines(
 
 
 def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlacement]:
-    """Extract embedded image placements and bounding boxes from a PDF page."""
+    """Extract visible embedded image placements clipped to the PDF page cropbox."""
     rect = page.rect
-    page_area = max(1.0, float(rect.width) * float(rect.height))
+    page_x0, page_y0 = float(rect.x0), float(rect.y0)
+    page_x1, page_y1 = float(rect.x1), float(rect.y1)
+    page_area = max(1.0, (page_x1 - page_x0) * (page_y1 - page_y0))
     placements: list[_ImagePlacement] = []
     seen_xrefs_on_page: set[int] = set()
 
@@ -328,14 +339,21 @@ def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlace
         if not bbox or len(bbox) != 4:
             continue
         x0, y0, x1, y1 = (float(v) for v in bbox)
-        img_area = max(0.0, (x1 - x0) * (y1 - y0))
-        area_ratio = min(1.0, img_area / page_area)
+        vis_w = max(0.0, min(x1, page_x1) - max(x0, page_x0))
+        vis_h = max(0.0, min(y1, page_y1) - max(y0, page_y0))
+        vis_area = vis_w * vis_h
+        if vis_area <= 0.0:
+            # Skip off-canvas / pasteboard images outside the visible page bounds.
+            continue
+        area_ratio = min(1.0, vis_area / page_area)
 
         extracted = doc.extract_image(xref)
         if not extracted or not extracted.get("image"):
             continue
         raw_bytes = bytes(extracted["image"])
         digest = hashlib.sha256(raw_bytes).hexdigest()
+        pixel_w = int(extracted.get("width", 0) or 0)
+        pixel_h = int(extracted.get("height", 0) or 0)
 
         seen_xrefs_on_page.add(xref)
         placements.append(
@@ -344,8 +362,10 @@ def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlace
                 xref=xref,
                 sha256=digest,
                 area_ratio=area_ratio,
-                y0=y0,
+                y0=max(y0, page_y0),
                 raw_bytes=raw_bytes,
+                pixel_width=pixel_w,
+                pixel_height=pixel_h,
             )
         )
 
@@ -632,6 +652,7 @@ def pdf_to_epub(
     cover_size: str | None = DEFAULT_COVER_SIZE,
     cover_search_pages: int = 5,
     cover_page: int | None = None,
+    cover_image_index: int | None = None,
     cover_image: Path | str | None = None,
     fit_illustrations: bool = True,
 ) -> PdfConvertReport:
@@ -679,10 +700,12 @@ def pdf_to_epub(
         raise ValueError("repeated_image_threshold must be at least 2.")
     if cover_search_pages < 1:
         raise ValueError("cover_search_pages must be at least 1.")
-    if cover_image is not None and cover_page is not None:
-        raise ValueError("Cannot specify both cover_image and cover_page.")
+    if cover_image is not None and (cover_page is not None or cover_image_index is not None):
+        raise ValueError("Cannot specify cover_image together with cover_page/cover_image_index.")
     if cover_page is not None and cover_page < 1:
         raise ValueError("cover_page is 1-based and must be at least 1.")
+    if cover_image_index is not None and cover_image_index < 1:
+        raise ValueError("cover_image_index is 1-based and must be at least 1.")
     parsed_cover_size = parse_cover_size(cover_size)
     illus_target_size = parsed_cover_size or (1600, 2560)
 
@@ -835,18 +858,29 @@ def pdf_to_epub(
             quality=max(jpeg_quality, 85),
         )
         _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
-    elif cover_page is not None:
-        if cover_page > page_count:
+    elif cover_page is not None or cover_image_index is not None:
+        target_cover_page = cover_page if cover_page is not None else 1
+        if target_cover_page > page_count:
             raise ValueError(
-                f"cover_page={cover_page} is out of range for PDF with {page_count} page(s)."
+                f"cover_page={target_cover_page} is out of range for PDF with {page_count} page(s)."
             )
-        page_idx = cover_page - 1
+        page_idx = target_cover_page - 1
         page_all_imgs = images_by_page.get(page_idx, [])
         page_kept_imgs = kept_images_by_page.get(page_idx, [])
         pool = page_kept_imgs if page_kept_imgs else page_all_imgs
         if not pool:
-            raise ValueError(f"Page {cover_page} does not contain an image to use as cover.")
-        chosen = max(pool, key=lambda p: p.area_ratio)
+            raise ValueError(
+                f"Page {target_cover_page} does not contain an image visible on the page."
+            )
+        if cover_image_index is not None:
+            if cover_image_index > len(pool):
+                raise ValueError(
+                    f"cover_image_index={cover_image_index} is out of range: "
+                    f"page {target_cover_page} has {len(pool)} visible image(s)."
+                )
+            chosen = pool[cover_image_index - 1]
+        else:
+            chosen = max(pool, key=_cover_candidate_score)
         if chosen in page_kept_imgs:
             page_kept_imgs.remove(chosen)
         if parsed_cover_size is not None:
@@ -880,7 +914,7 @@ def pdf_to_epub(
                 cand_images = kept_images_by_page.get(cand_idx, [])
 
                 if cand_images and cand_text_len <= 120:
-                    best_cover = max(cand_images, key=lambda p: p.area_ratio)
+                    best_cover = max(cand_images, key=_cover_candidate_score)
                     if best_cover.area_ratio >= 0.45:
                         cand_images.remove(best_cover)
                         if parsed_cover_size is not None:

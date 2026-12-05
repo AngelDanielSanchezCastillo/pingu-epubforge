@@ -938,6 +938,17 @@ def pdf2epub_cmd(
             help="Explicit 1-based PDF page number to extract as cover (errors if no image).",
         ),
     ] = None,
+    cover_image_index: Annotated[
+        int | None,
+        typer.Option(
+            "--cover-image-index",
+            min=1,
+            help=(
+                "Optional 1-based image index on --cover-page (or page 1) "
+                "when multiple images exist."
+            ),
+        ),
+    ] = None,
     cover_image: Annotated[
         Path | None,
         typer.Option(
@@ -994,6 +1005,7 @@ def pdf2epub_cmd(
             cover_size=cover_size,
             cover_search_pages=cover_search_pages,
             cover_page=cover_page,
+            cover_image_index=cover_image_index,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
         )

@@ -237,6 +237,7 @@ def create_mcp_server() -> Any:
         cover_size: str = DEFAULT_COVER_SIZE,
         cover_search_pages: int = 5,
         cover_page: int | None = None,
+        cover_image_index: int | None = None,
         cover_image: str | None = None,
         fit_illustrations: bool = True,
     ) -> dict[str, Any]:
@@ -263,6 +264,7 @@ def create_mcp_server() -> Any:
             cover_size=cover_size,
             cover_search_pages=cover_search_pages,
             cover_page=cover_page,
+            cover_image_index=cover_image_index,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
         ).to_dict()
