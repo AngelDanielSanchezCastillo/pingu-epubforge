@@ -127,19 +127,68 @@ print(f"Saved {forged.saved_percent:.1f}% -> {forged.output_path}")
 
 ---
 
-## AI Agents: Agent Skill & MCP 2.0 Server
+## Use with an AI Assistant (No Coding Required)
 
-Non-technical readers and authors can let an AI assistant operate `pingu-epubforge` on their behalf in two ways:
+You do **not** need to memorize terminal commands to use `pingu-epubforge`. Once connected to an AI assistant via **MCP** (Model Context Protocol), you can simply ask in plain language to inspect, fix, compress, clean, edit metadata, or convert a PDF to EPUB. Everything runs **100% locally on your computer** (your books are never uploaded anywhere, and the server starts and stops automatically with your AI app).
 
-### 1. Agent Skill (`SKILL.md`) — Zero Extra Dependencies
+### Step 1 — Install `uv` (one-time setup)
 
-For terminal-capable agents (**Antigravity**, **Claude Code**, **Codex**, **Cursor**, **Gemini CLI**), this repository includes a ready-to-use skill at [`.agents/skills/pingu-epubforge/SKILL.md`](.agents/skills/pingu-epubforge/SKILL.md).
+`uv` downloads Python and `pingu-epubforge` automatically on demand so you never have to manage virtual environments:
 
-It teaches the agent the safe workflow (`inspect --json` → `clean --dry-run --json` → `forge --json` → verify `audit_after.is_valid`) using `uvx pingu-epubforge` with progressive disclosure and zero background processes.
+- **macOS / Linux** (paste into Terminal):
+  ```bash
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  ```
+- **Windows** (paste into PowerShell):
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  ```
 
-### 2. MCP 2.0 Stdio Server (`[mcp]` extra)
+Restart your terminal / AI app after installing `uv`.
 
-For desktop AI apps without shell access (such as **Claude Desktop**) or any MCP-compatible client, add `pingu-epubforge-mcp` to your `mcp_config.json` / Claude Desktop config. It runs **on-demand over `stdio`** (no open network ports; starts and exits automatically with your client app):
+### Step 2 — Connect `pingu-epubforge` to your AI app
+
+Choose the app you use (replace `pingu-epubforge[all]` with `pingu-epubforge[mcp]` if you do not need PDF conversion):
+
+#### OpenCode
+Add the `mcp` block to `~/.config/opencode/opencode.json` (or `opencode.json` in a folder), restart OpenCode, and run `/mcps` to confirm it is connected:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "pingu-epubforge": {
+      "enabled": true,
+      "type": "local",
+      "command": ["uvx", "--from", "pingu-epubforge[all]", "pingu-epubforge-mcp"]
+    }
+  }
+}
+```
+
+#### Visual Studio Code (Copilot Chat)
+**Easiest way (no JSON editing):**
+1. Press `Cmd+Shift+P` (macOS) or `Ctrl+Shift+P` (Windows/Linux).
+2. Type and select **`MCP: Add Server`**.
+3. Choose **`Command (stdio)`**.
+4. Enter: `uvx --from pingu-epubforge[all] pingu-epubforge-mcp`
+5. Name it `pingu-epubforge` and choose **Global** (available everywhere) or **Workspace**.
+
+Or save `.vscode/mcp.json` manually:
+
+```json
+{
+  "servers": {
+    "pingu-epubforge": {
+      "command": "uvx",
+      "args": ["--from", "pingu-epubforge[all]", "pingu-epubforge-mcp"]
+    }
+  }
+}
+```
+
+#### Claude Desktop, Gemini CLI, Cursor, or Antigravity
+Add this block to your client's MCP config file (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows, `~/.gemini/settings.json` for Gemini CLI, or `.cursor/mcp.json` for Cursor) and restart the app:
 
 ```json
 {
@@ -152,9 +201,23 @@ For desktop AI apps without shell access (such as **Claude Desktop**) or any MCP
 }
 ```
 
-Use `"pingu-epubforge[mcp]"` instead of `"[all]"` if you only need the EPUB tools without `PyMuPDF`.
+### Step 3 — Ask your AI assistant in plain language
+
+Once connected, open a chat in your AI app and ask things like:
+
+- *"Inspect `/path/to/book.epub` and tell me if it has any Kindle compatibility problems."*
+- *"Prepare `/path/to/book.epub` for Send to Kindle: compress it under 45 MB, clean the table of contents, and fix excessive dialogue indentation."*
+- *"Check `/path/to/book.epub` for repeated watermark images (preview first before removing)."*
+- *"Convert `/path/to/manuscript.pdf` into an EPUB in Spanish using `/path/to/cover.png` as the cover."*
+- *"Update the title, author, and series metadata of `/path/to/book.epub`."*
+
+All operations are **non-destructive by default** (your original file stays untouched unless you explicitly ask to overwrite it).
 
 Exposed MCP tools: `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, `convert_pdf_to_epub`, `get_epub_metadata`, and `update_epub_metadata`.
+
+### Alternative: Agent Skill (`SKILL.md`) — Zero Extra Dependencies
+
+For terminal-capable agents (**Antigravity**, **Claude Code**, **Codex**, **Cursor**, **Gemini CLI**, **OpenCode**), this repository also includes a ready-to-use Agent Skill at [`.agents/skills/pingu-epubforge/SKILL.md`](.agents/skills/pingu-epubforge/SKILL.md). It guides the agent through the safe CLI workflow (`inspect --json` → `clean --dry-run --json` → `forge --json` → verify `audit_after.is_valid`) using `uvx pingu-epubforge`.
 
 ---
 
