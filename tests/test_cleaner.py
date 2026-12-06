@@ -370,3 +370,133 @@ def test_clean_anchor_migration_to_parent_img_id_and_forge_repack(
     assert repacked.clean_report is None
     assert repacked.fix_report is None
     assert repacked.compress_report is None
+
+
+def test_forge_presets_and_explicit_overrides(
+    epub_builder: Callable[..., Path],
+    tmp_path: Path,
+) -> None:
+    """Forge presets standardize EPUBs consistently while explicit args always override."""
+    import io
+
+    import pytest
+    from PIL import Image
+
+    wm_bytes = make_dummy_image_bytes(32, 24, (130, 130, 130))
+    cover_bytes = make_dummy_image_bytes(600, 800, (30, 80, 150))
+    spread_bytes = make_dummy_image_bytes(1600, 1000, (190, 90, 40))
+
+    images = [
+        SyntheticImage(filename="images/cover.png", data=cover_bytes),
+        SyntheticImage(filename="images/spread.png", data=spread_bytes),
+        *[SyntheticImage(filename=f"images/wm_{i}.png", data=wm_bytes) for i in range(1, 6)],
+    ]
+    chapters = [
+        SyntheticChapter(
+            filename="cover.xhtml",
+            title="Cover",
+            body_html='<p><img src="images/cover.png" alt="Cover"/></p>',
+        ),
+        SyntheticChapter(
+            filename="ch1.xhtml",
+            title="Capítulo 1 ..... 5",
+            body_html=(
+                "<h1>Capítulo 1</h1>\n"
+                '<p><img src="images/wm_1.png" alt="WM"/></p>\n'
+                '<p><img src="images/wm_2.png" alt="WM"/></p>\n'
+                '<p><img src="images/wm_3.png" alt="WM"/></p>\n'
+                '<p><img src="images/wm_4.png" alt="WM"/></p>\n'
+                '<p><img src="images/wm_5.png" alt="WM"/></p>\n'
+                "<p>Synthetic chapter prose.</p>"
+            ),
+        ),
+        SyntheticChapter(
+            filename="plate.xhtml",
+            title="Illustration",
+            body_html='<p><img src="images/spread.png" alt="Spread"/></p>',
+        ),
+    ]
+    src = epub_builder(
+        tmp_path / "preset_book.epub",
+        chapters=chapters,
+        images=images,
+        language="en",
+    )
+
+    def _read_img_size(epub_file: str, stem: str) -> tuple[int, int]:
+        with zipfile.ZipFile(epub_file, "r") as zf:
+            match = next(n for n in zf.namelist() if n.startswith(f"OEBPS/images/{stem}."))
+            with Image.open(io.BytesIO(zf.read(match))) as im:
+                return im.size
+
+    # 1. standard preset: 1600x2400 cover (2:3), no rotation, all stages enabled
+    rep_std = forge_epub(src, output_path=tmp_path / "out_std.epub", preset="standard")
+    assert rep_std.preset == "standard"
+    assert rep_std.audit_after.is_valid is True
+    assert rep_std.clean_report is not None
+    assert len(rep_std.clean_report.removed_image_files) == 5
+    assert rep_std.compress_report is not None
+    with zipfile.ZipFile(rep_std.output_path, "r") as zf:
+        names = set(zf.namelist())
+        assert "OEBPS/titlepage.xhtml" in names
+        assert "OEBPS/contents.xhtml" in names
+    cov_w, cov_h = _read_img_size(rep_std.output_path, "cover")
+    assert abs((cov_h / cov_w) - 1.5) < 0.02
+    spr_w, spr_h = _read_img_size(rep_std.output_path, "spread")
+    assert spr_w > spr_h  # still landscape
+
+    # 2. kindle preset: 1600x2560 cover (1:1.6 ratio), still no rotation
+    rep_kindle = forge_epub(src, output_path=tmp_path / "out_kindle.epub", preset="kindle")
+    assert rep_kindle.preset == "kindle"
+    assert rep_kindle.audit_after.is_valid is True
+    cov_w, cov_h = _read_img_size(rep_kindle.output_path, "cover")
+    assert abs((cov_h / cov_w) - 1.6) < 0.02
+    spr_w, spr_h = _read_img_size(rep_kindle.output_path, "spread")
+    assert spr_w > spr_h
+
+    # 3. pingu preset + language override: 1600x2560 cover, landscape rotated CCW, Spanish TOC
+    rep_pingu = forge_epub(
+        src,
+        output_path=tmp_path / "out_pingu.epub",
+        preset="pingu",
+        language="es",
+    )
+    assert rep_pingu.preset == "pingu"
+    assert rep_pingu.audit_after.is_valid is True
+    assert rep_pingu.fix_report is not None
+    assert rep_pingu.fix_report.toc_page_title == "Contenido"
+    spr_w, spr_h = _read_img_size(rep_pingu.output_path, "spread")
+    assert spr_h > spr_w  # rotated to portrait
+
+    # 3b. Idempotency: re-running preset="pingu" must NOT duplicate titlepage or contents_1.xhtml
+    rep_pingu_again = forge_epub(
+        rep_pingu.output_path,
+        output_path=tmp_path / "out_pingu_again.epub",
+        preset="pingu",
+    )
+    assert rep_pingu_again.audit_after.is_valid is True
+    with zipfile.ZipFile(rep_pingu_again.output_path, "r") as zf:
+        names_again = set(zf.namelist())
+        assert "OEBPS/titlepage.xhtml" in names_again
+        assert "OEBPS/contents.xhtml" in names_again
+        assert not any("contents_1" in n or "titlepage_1" in n for n in names_again)
+
+    # 4. Explicit overrides always win over preset
+    rep_override = forge_epub(
+        src,
+        output_path=tmp_path / "out_override.epub",
+        preset="pingu",
+        rotate_landscape="none",
+        compress=False,
+        title_page=False,
+    )
+    assert rep_override.audit_after.is_valid is True
+    assert rep_override.compress_report is None
+    with zipfile.ZipFile(rep_override.output_path, "r") as zf:
+        assert "OEBPS/titlepage.xhtml" not in set(zf.namelist())
+    spr_w, spr_h = _read_img_size(rep_override.output_path, "spread")
+    assert spr_w > spr_h
+
+    # 5. Invalid preset name raises actionable ValueError
+    with pytest.raises(ValueError, match="Invalid forge preset"):
+        forge_epub(src, output_path=tmp_path / "bad.epub", preset="unknown")

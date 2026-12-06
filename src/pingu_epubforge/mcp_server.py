@@ -12,6 +12,12 @@ from typing import Any
 
 from pingu_epubforge.__version__ import __version__
 from pingu_epubforge.core.cover_utils import DEFAULT_COVER_SIZE
+from pingu_epubforge.core.models import (
+    ForgePreset,
+    LandscapeRotateMode,
+    TocPageMode,
+    TrackingMode,
+)
 from pingu_epubforge.tools.auditor import audit_epub
 from pingu_epubforge.tools.cleaner import clean_epub
 from pingu_epubforge.tools.compressor import compress_epub
@@ -22,10 +28,105 @@ from pingu_epubforge.tools.pdf_converter import pdf_to_epub
 
 _SERVER_INSTRUCTIONS = (
     "pingu-epubforge inspects, repairs, cleans, compresses, and builds standards-compliant "
-    "EPUB files. Prefer running inspect_epub first to diagnose issues. Keep operations "
-    "non-destructive (in_place=False) unless the user explicitly asks to overwrite their file. "
-    "For clean_epub_file, preview with dry_run=True before deleting repeated images."
+    "EPUB files for Kindle, Kobo, and Apple Books.\n"
+    "Operating guidelines:\n"
+    "1. Always run inspect_epub first to diagnose issues and archive size.\n"
+    "2. Keep operations non-destructive (in_place=False) unless the user explicitly asks to "
+    "overwrite their original file.\n"
+    "3. For clean_epub, preview with dry_run=True before deleting repeated images.\n"
+    "4. Standardized front-matter options across convert_pdf_to_epub, fix_epub, and forge_epub:\n"
+    "   - toc_page: 'standalone' (dedicated contents.xhtml page; default on convert_pdf_to_epub), "
+    "'inline' (rebuild printed TOC paragraphs in place), or 'none' (default opt-in on fix/forge).\n"
+    "   - toc_title: optional custom heading (defaults to printed PDF/EPUB heading or language "
+    "standard such as 'Contenido' for es / 'Contents' for en). If toc_title_fallback_used is true "
+    "in the result, let the user know they can customize it via toc_title.\n"
+    "   - title_page: creates a centered standalone titlepage.xhtml after the cover (True by "
+    "default on convert_pdf_to_epub; opt-in False on fix_epub/forge_epub).\n"
+    "5. For convert_pdf_to_epub, tracking controls wide letter-spaced text once visual lines are "
+    "merged: 'css' (default: clean words + CSS letter-spacing), 'plain' (clean words without CSS), "
+    "or 'keep' (preserve literal spaces).\n"
+    "6. Illustration screen options across convert_pdf_to_epub, fix_epub, and forge_epub:\n"
+    "   - fit_illustrations (default False): keeps native uncropped proportions; when True, fits\n"
+    "     portrait illustrations to 3:4 screen ratio (1500x2000, separate from cover_size).\n"
+    "   - rotate_landscape ('none'|'ccw'|'cw', default 'none'): rotates horizontal illustrations\n"
+    "     90 deg for full-screen Kindle/Kobo viewing when turned sideways (never rotates cover).\n"
+    "7. Forge standardization presets on forge_epub (explicit arguments always override):\n"
+    "   - preset='none' (default): conservative (fix_kindle=True, other stages opt-in).\n"
+    "   - preset='standard': full universal standardization (clean watermarks, fix Kindle, "
+    "normalize CSS, standalone titlepage.xhtml + contents.xhtml, 1600x2400 cover, compress "
+    "<=45 MB / max_height=2048; no artwork rotation).\n"
+    "   - preset='kindle': same full standardization with 1600x2560 Kindle cover (no rotation).\n"
+    "   - preset='pingu' (author's opinionated signature preset): everything in 'kindle' PLUS "
+    "rotate_landscape='ccw' (rotates horizontal interior spreads 90 deg CCW). Always inform the "
+    "user clearly about these standardizing modifications when applying a preset.\n"
+    "Read resource epubforge://guide/workflows for the full playbook."
 )
+
+_WORKFLOW_GUIDE_MARKDOWN = """\
+# pingu-epubforge Workflow Guide (v0.2.0)
+
+Use `pingu-epubforge` safely to inspect, repair, clean, compress, edit metadata, and convert
+digitally typeset PDFs into standards-compliant EPUB 3 files.
+
+## Safety Rules
+1. **Non-destructive by default:** Never pass `in_place=True` unless explicitly requested.
+2. **Audit first:** Call `inspect_epub` before modifying an existing EPUB.
+3. **Preview before deleting repeated images:** Call `clean_epub(..., dry_run=True)` first.
+4. **Verify post-audit:** Always confirm `audit_after.is_valid == True` before reporting success.
+
+## Standardized Front-Matter & Typography Options (v0.2.0)
+- **`toc_page` (`standalone` | `inline` | `none`)**:
+  - `standalone` *(default in `convert_pdf_to_epub`, opt-in in `fix_epub`/`forge_epub`)*: builds a
+    dedicated clickable `contents.xhtml` page (extracting a printed text TOC if present, or
+    generating one from detected chapters while preserving any image-based TOC artwork).
+  - `inline`: rebuilds broken printed-TOC paragraphs (`Prólogo ..... 3`) in place as `<ol>`.
+  - `none` *(default in `fix_epub`/`forge_epub`)*: disables HTML TOC page generation/rebuilding.
+- **`toc_title`**: optional custom heading (e.g. `"Índice"` or `"Table of Contents"`). When
+  omitted, preserves the original printed heading or falls back to the language standard
+  (`es` -> `"Contenido"`, `en` -> `"Contents"`). Mention this tip if `toc_title_fallback_used` is
+  true.
+- **`title_page` (bool)**: creates a centered standalone `titlepage.xhtml` right after the cover
+  (`True` by default in `convert_pdf_to_epub`, `False` opt-in in `fix_epub`/`forge_epub`).
+- **`tracking` (`css` | `plain` | `keep`, `convert_pdf_to_epub`)**:
+  - `css` *(default)*: merges fragmented visual lines, normalizes letter-spaced words for search
+    and TTS, and preserves the visual spacing via CSS `p.tracked { letter-spacing: 0.22em }`.
+  - `plain`: normalizes words into plain `<p>` without extra CSS.
+  - `keep`: merges fragmented visual lines (never 1 letter per row) while keeping literal spaces.
+- **Illustration layout (`fit_illustrations`, `rotate_landscape`)**:
+  - `fit_illustrations` *(default `False`)*: preserves original uncropped illustration proportions
+    by default (independent of the `1:1.6` bookshelf `cover_size`). Set `True` to fit portrait
+    illustrations to the `3:4` e-reader screen ratio (`1500x2000`).
+  - `rotate_landscape` (`none` | `ccw` | `cw`, default `none`): physically rotates horizontal
+    illustrations 90 degrees (`ccw` = top on left, classic print standard; `cw` = top on right)
+    for full-screen Kindle/Kobo viewing without ever rotating the book cover.
+
+## Forge Presets (`forge_epub(..., preset=...)`)
+Presets enable full EPUB standardization in one option while still letting any explicit parameter
+override individual behaviors. Because presets actively standardize the book (removing repeated
+watermarks, normalizing CSS layout, adding `titlepage.xhtml` + `contents.xhtml`, resizing the
+cover, compressing images, and in `pingu` rotating horizontal spreads), clearly tell the user
+which modifications will be applied:
+
+- **`none`** *(default)*: conservative — runs only `fix_kindle=True`; every other stage is opt-in.
+- **`standard`** *(universal multi-reader: Apple Books / Kobo / tablets)*:
+  `clean_repeated=True`, `fix_kindle=True`, `clean_toc=True`, `normalize_layout=True`,
+  `toc_page="standalone"`, `title_page=True`, `cover_size="1600x2400"` (2:3),
+  `compress=True`, `max_mb=45`, `max_height=2048`, `fit_illustrations=False`,
+  `rotate_landscape="none"`.
+- **`kindle`** *(Send to Kindle ready, no artwork rotation)*:
+  identical to `standard`, except `cover_size="1600x2560"` (1:1.6 Kindle bookshelf standard).
+- **`pingu`** *(author's opinionated signature preset)*:
+  everything in `kindle` **plus** `rotate_landscape="ccw"` (rotates horizontal/landscape interior
+  illustrations 90 degrees CCW for full-screen viewing when turning a Kindle/Kobo sideways; never
+  rotates the cover).
+
+## Recommended Flows
+- **Kindle prep (existing EPUB):** `inspect_epub` -> `clean_epub(dry_run=True)` -> `forge_epub`
+  with `preset="kindle"` (or `preset="pingu"` if the user wants horizontal spreads rotated 90 deg
+  CCW for Kindle/Kobo, or `preset="standard"` for Apple Books/Kobo 2:3 covers).
+- **PDF to EPUB:** `convert_pdf_to_epub` with `language` (`es`/`en`/etc.), optional `cover_image`
+  or `cover_page`, `toc_page="standalone"`, `title_page=True`, `tracking="css"`.
+"""
 
 
 def _import_mcp_sdk() -> tuple[Any, Any]:
@@ -88,8 +189,12 @@ def create_mcp_server() -> Any:
         clean_toc: bool = False,
         cover_size: str = DEFAULT_COVER_SIZE,
         cover_image: str | None = None,
-        fit_illustrations: bool = True,
+        fit_illustrations: bool = False,
+        rotate_landscape: LandscapeRotateMode = LandscapeRotateMode.NONE,
         normalize_layout: bool = False,
+        toc_page: TocPageMode = TocPageMode.NONE,
+        toc_title: str | None = None,
+        title_page: bool = False,
     ) -> dict[str, Any]:
         """Repair Kindle E999 structural and navigation defects non-destructively by default."""
         return fix_epub(
@@ -100,7 +205,11 @@ def create_mcp_server() -> Any:
             cover_size=cover_size,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
             normalize_layout=normalize_layout,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
         ).to_dict()
 
     def compress_epub_tool(
@@ -154,23 +263,28 @@ def create_mcp_server() -> Any:
     def forge_epub_tool(
         input_path: str,
         output_path: str | None = None,
+        preset: ForgePreset = ForgePreset.NONE,
         in_place: bool = False,
-        clean_repeated: bool = False,
+        clean_repeated: bool | None = None,
         min_repeats: int = 5,
         max_area_ratio: float | None = 0.5,
-        clean_toc: bool = False,
-        fix_kindle: bool = True,
-        compress: bool = False,
+        clean_toc: bool | None = None,
+        fix_kindle: bool | None = None,
+        compress: bool | None = None,
         max_mb: float | None = None,
         quality: int = 82,
         min_quality: int = 65,
         max_width: int | None = None,
         max_height: int | None = None,
         flatten_alpha: bool = False,
-        cover_size: str = DEFAULT_COVER_SIZE,
+        cover_size: str | None = None,
         cover_image: str | None = None,
-        fit_illustrations: bool = True,
-        normalize_layout: bool = False,
+        fit_illustrations: bool | None = None,
+        rotate_landscape: LandscapeRotateMode | None = None,
+        normalize_layout: bool | None = None,
+        toc_page: TocPageMode | None = None,
+        toc_title: str | None = None,
+        title_page: bool | None = None,
         title: str | None = None,
         author: str | None = None,
         language: str | None = None,
@@ -182,10 +296,11 @@ def create_mcp_server() -> Any:
         series: str | None = None,
         series_index: str | None = None,
     ) -> dict[str, Any]:
-        """Run clean -> fix -> compress in one safe, audited pipeline."""
+        """Run clean -> fix -> compress in one safe, audited pipeline with optional presets."""
         return forge_epub(
             input_path,
             output_path=output_path,
+            preset=preset,
             in_place=in_place,
             clean_repeated=clean_repeated,
             min_repeats=min_repeats,
@@ -202,7 +317,11 @@ def create_mcp_server() -> Any:
             cover_size=cover_size,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
             normalize_layout=normalize_layout,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
             title=title,
             author=author,
             language=language,
@@ -239,7 +358,12 @@ def create_mcp_server() -> Any:
         cover_page: int | None = None,
         cover_image_index: int | None = None,
         cover_image: str | None = None,
-        fit_illustrations: bool = True,
+        fit_illustrations: bool = False,
+        rotate_landscape: LandscapeRotateMode = LandscapeRotateMode.NONE,
+        toc_page: TocPageMode = TocPageMode.STANDALONE,
+        toc_title: str | None = None,
+        title_page: bool = True,
+        tracking: TrackingMode = TrackingMode.CSS,
     ) -> dict[str, Any]:
         """Convert a digitally typeset PDF into a validated reflowable EPUB."""
         return pdf_to_epub(
@@ -267,6 +391,11 @@ def create_mcp_server() -> Any:
             cover_image_index=cover_image_index,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
+            tracking=tracking,
         ).to_dict()
 
     def get_epub_metadata_tool(epub_path: str) -> dict[str, Any]:
@@ -323,7 +452,9 @@ def create_mcp_server() -> Any:
         description=(
             "Apply safe deterministic repairs: strip OS junk, normalize non-ASCII/NFD filenames "
             "to ASCII and update references, add UTF-8 XML declarations, repair broken NCX/NAV "
-            "targets and footnote back-links, optionally strip TOC dot leaders, and post-audit."
+            "targets and footnote back-links, optionally strip TOC dot leaders, add a centered "
+            "title page (title_page=True), rebuild/create an HTML TOC page "
+            "(toc_page='standalone'|'inline'|'none', toc_title), and post-audit."
         ),
         annotations=transform_ann,
     )(fix_epub_tool)
@@ -351,9 +482,13 @@ def create_mcp_server() -> Any:
         name="forge_epub",
         title="All-in-One EPUB Forge Pipeline",
         description=(
-            "Run the combined EPUB optimization pipeline (clean repeated images -> fix Kindle "
-            "structural issues -> compress images to target size) in an isolated temp workspace "
-            "and write a validated output EPUB atomically."
+            "Run the combined EPUB optimization pipeline (clean repeated images -> metadata -> "
+            "fix Kindle structural issues -> compress images) in an isolated temp workspace and "
+            "write a validated output EPUB atomically. Supports preset='none' (default), "
+            "'standard' (full universal EPUB standardization, 1600x2400 cover), 'kindle' (full "
+            "standardization with 1600x2560 cover, <=45 MB, no rotation), and 'pingu' (author's "
+            "opinionated preset: everything in 'kindle' PLUS 90 deg CCW rotation of horizontal "
+            "interior spreads). Explicit arguments always override preset values."
         ),
         annotations=transform_ann,
     )(forge_epub_tool)
@@ -362,8 +497,12 @@ def create_mcp_server() -> Any:
         title="Convert Typeset PDF to Reflowable EPUB",
         description=(
             "Convert a digitally typeset PDF into a clean reflowable EPUB using bounding-box "
-            "geometry (margin cropping, repeated/tiny image filtering, full-page illustration "
-            "pages, paragraph reconstruction, and chapter/TOC detection). Requires [pdf] extra."
+            "geometry: margin cropping, repeated/tiny image filtering, centered full-page SVG "
+            "illustrations (fit_illustrations for 3:4 screen fit, rotate_landscape='none'|'ccw'|"
+            "'cw' for Kindle/Kobo landscape plates), visual-line fragment merging with "
+            "tracking='css'|'plain'|'keep', standalone centered titlepage.xhtml (title_page=True), "
+            "standalone/inline HTML TOC page (toc_page='standalone'|'inline'|'none', toc_title), "
+            "and EPUB 3 navigation. Requires [pdf] extra."
         ),
         annotations=transform_ann,
     )(convert_pdf_to_epub_tool)
@@ -385,6 +524,79 @@ def create_mcp_server() -> Any:
         ),
         annotations=transform_ann,
     )(update_epub_metadata_tool)
+
+    # MCP 2.x Resource exposing the full agent workflow guide directly from the server
+    def workflow_guide_resource() -> str:
+        """Return the complete pingu-epubforge workflow playbook for AI assistants."""
+        return _WORKFLOW_GUIDE_MARKDOWN
+
+    server.resource(
+        "epubforge://guide/workflows",
+        name="workflow_guide",
+        title="pingu-epubforge Workflow Guide",
+        description=(
+            "Complete safety rules, front-matter options (toc_page, toc_title, title_page), "
+            "tracking modes (css/plain/keep), and recommended workflows for pingu-epubforge."
+        ),
+        mime_type="text/markdown",
+    )(workflow_guide_resource)
+
+    # MCP 2.x Guided Prompts for one-click workflows in compatible AI apps
+    def prepare_epub_for_kindle_prompt(epub_path: str, max_mb: float = 45.0) -> str:
+        """Guide the assistant to audit, preview repeated images, and forge an EPUB for Kindle."""
+        return (
+            f"Prepare '{epub_path}' for Send to Kindle (target <= {max_mb} MB) non-destructively:\n"
+            "1. Call inspect_epub first and summarize errors, warnings, and image sizes.\n"
+            "2. If duplicate/repeated images exist, call clean_epub with dry_run=True and show "
+            "the candidates before removing them.\n"
+            "3. Call forge_epub with preset='kindle' (or preset='pingu' if the user wants "
+            "horizontal spreads rotated 90 deg CCW for full-screen Kindle viewing; or "
+            "preset='standard' for Apple Books/Kobo 2:3 covers) and max_mb="
+            f"{max_mb}. Clearly inform the user of the standardizing modifications applied "
+            "(watermark cleanup, CSS normalization, standalone title/TOC pages, compression, "
+            "and rotation if 'pingu').\n"
+            "4. Verify audit_after.is_valid is True and report size savings and output path."
+        )
+
+    def convert_pdf_to_epub_guided_prompt(pdf_path: str, language: str = "es") -> str:
+        """Guide the assistant to convert a PDF to EPUB with clean title page, TOC, and tracking."""
+        return (
+            f"Convert '{pdf_path}' into a reflowable EPUB (language='{language}'):\n"
+            "1. Call convert_pdf_to_epub with title_page=True, toc_page='standalone', "
+            "tracking='css', and language="
+            f"'{language}'.\n"
+            "2. Check audit_after.is_valid, has_cover, has_title_page, toc_page_source, "
+            "toc_page_title, and inline_toc_entries_linked.\n"
+            "3. If toc_title_fallback_used is True, mention the default heading used and remind "
+            "the user they can customize it with toc_title (or switch tracking to 'plain'/'keep', "
+            "or enable rotate_landscape='ccw'/'cw' for full-screen Kindle landscape illustrations)."
+        )
+
+    def audit_and_fix_epub_prompt(epub_path: str) -> str:
+        """Guide the assistant to inspect an EPUB and apply safe structural repairs."""
+        return (
+            f"Inspect and repair '{epub_path}' non-destructively:\n"
+            "1. Call inspect_epub to list every structural or Kindle E999 issue.\n"
+            "2. Call fix_epub with clean_toc=True (and optional toc_page='standalone', "
+            "title_page=True, normalize_layout=True if broken TOC/title/layout issues exist).\n"
+            "3. Confirm audit_after.is_valid is True and summarize all actions applied."
+        )
+
+    server.prompt(
+        name="prepare_epub_for_kindle",
+        title="Prepare EPUB for Send to Kindle",
+        description="Guided audit -> preview repeated images -> forge pipeline for Kindle.",
+    )(prepare_epub_for_kindle_prompt)
+    server.prompt(
+        name="convert_pdf_to_epub_guided",
+        title="Convert PDF to Reflowable EPUB",
+        description="Guided PDF-to-EPUB conversion with title page, clickable TOC, and tracking.",
+    )(convert_pdf_to_epub_guided_prompt)
+    server.prompt(
+        name="audit_and_fix_epub",
+        title="Audit & Repair EPUB",
+        description="Guided structural audit and non-destructive repair workflow.",
+    )(audit_and_fix_epub_prompt)
 
     return server
 

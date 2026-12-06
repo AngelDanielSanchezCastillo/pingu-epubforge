@@ -15,6 +15,39 @@ class Severity(StrEnum):
     INFO = "info"
 
 
+class TrackingMode(StrEnum):
+    """How ``pdf2epub`` renders wide letter-spaced (tracked) text in XHTML."""
+
+    CSS = "css"
+    PLAIN = "plain"
+    KEEP = "keep"
+
+
+class TocPageMode(StrEnum):
+    """How HTML Table of Contents pages are handled in the EPUB spine."""
+
+    STANDALONE = "standalone"
+    INLINE = "inline"
+    NONE = "none"
+
+
+class LandscapeRotateMode(StrEnum):
+    """Optional 90-degree physical rotation for horizontal/landscape interior illustrations."""
+
+    NONE = "none"
+    CCW = "ccw"
+    CW = "cw"
+
+
+class ForgePreset(StrEnum):
+    """Preconfigured all-in-one profiles for ``forge``."""
+
+    NONE = "none"
+    STANDARD = "standard"
+    KINDLE = "kindle"
+    PINGU = "pingu"
+
+
 @dataclass(frozen=True)
 class Issue:
     """Single structural, encoding, or compatibility issue detected in an EPUB."""
@@ -146,6 +179,8 @@ class FixReport:
     actions: list[FixAction]
     audit_before: AuditReport
     audit_after: AuditReport
+    toc_page_title: str | None = None
+    toc_title_fallback_used: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the fix report to a JSON-friendly dictionary."""
@@ -158,6 +193,8 @@ class FixReport:
             "errors_after": len(self.audit_after.errors),
             "warnings_before": len(self.audit_before.warnings),
             "warnings_after": len(self.audit_after.warnings),
+            "toc_page_title": self.toc_page_title,
+            "toc_title_fallback_used": self.toc_title_fallback_used,
             "audit_after": self.audit_after.to_dict(),
         }
 
@@ -302,6 +339,7 @@ class ForgeReport:
     fix_report: FixReport | None
     compress_report: CompressionReport | None
     audit_after: AuditReport
+    preset: str = "none"
 
     @property
     def saved_bytes(self) -> int:
@@ -320,6 +358,7 @@ class ForgeReport:
         return {
             "input_path": self.input_path,
             "output_path": self.output_path,
+            "preset": self.preset,
             "original_epub_bytes": self.original_epub_bytes,
             "final_epub_bytes": self.final_epub_bytes,
             "saved_bytes": self.saved_bytes,
@@ -352,6 +391,12 @@ class PdfConvertReport:
     audit_after: AuditReport
     has_cover: bool = False
     cover_dimensions: tuple[int, int] | None = None
+    has_title_page: bool = False
+    toc_page_source: str = "none"
+    toc_page_title: str | None = None
+    toc_title_fallback_used: bool = False
+    inline_toc_blocks_rebuilt: int = 0
+    inline_toc_entries_linked: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the PDF conversion report to a JSON-friendly dictionary."""
@@ -366,9 +411,15 @@ class PdfConvertReport:
             "paragraph_count": self.paragraph_count,
             "has_cover": self.has_cover,
             "cover_dimensions": list(self.cover_dimensions) if self.cover_dimensions else None,
+            "has_title_page": self.has_title_page,
+            "toc_page_source": self.toc_page_source,
+            "toc_page_title": self.toc_page_title,
+            "toc_title_fallback_used": self.toc_title_fallback_used,
             "illustrations_kept": self.illustrations_kept,
             "images_discarded_repeated": self.images_discarded_repeated,
             "images_discarded_small": self.images_discarded_small,
+            "inline_toc_blocks_rebuilt": self.inline_toc_blocks_rebuilt,
+            "inline_toc_entries_linked": self.inline_toc_entries_linked,
             "output_bytes": self.output_bytes,
             "audit_after": self.audit_after.to_dict(),
         }

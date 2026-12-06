@@ -17,7 +17,7 @@ runner = CliRunner()
 
 def test_version_single_source_of_truth() -> None:
     """Package __version__ matches installed distribution metadata."""
-    assert __version__ == "0.1.0"
+    assert __version__ == "0.2.0"
     assert pingu_epubforge.__version__ == __version__
     assert pkg_version("pingu-epubforge") == __version__
 
@@ -278,3 +278,110 @@ def test_cli_metadata_read_and_update(valid_epub: Path, tmp_path: Path) -> None:
     assert data["metadata_after"]["author"] == "Example Author"
     assert data["metadata_after"]["series"] == "CLI Series"
     assert data["audit_after"]["is_valid"] is True
+
+
+def test_cli_rebuild_inline_toc_flags(synthetic_novel_pdf: Path, tmp_path: Path) -> None:
+    """CLI accepts --toc-page, --toc-title, --title-page, and --tracking across commands."""
+    out_epub = tmp_path / "cli_no_inline_toc.epub"
+    res = runner.invoke(
+        app,
+        [
+            "pdf2epub",
+            str(synthetic_novel_pdf),
+            "-o",
+            str(out_epub),
+            "--toc-page",
+            "none",
+            "--no-title-page",
+            "--tracking",
+            "keep",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0
+    payload = json.loads(res.stdout)
+    assert payload["has_title_page"] is False
+    assert payload["toc_page_source"] == "none"
+    assert payload["inline_toc_blocks_rebuilt"] == 0
+    assert payload["audit_after"]["is_valid"] is True
+
+    # Rich output shows helpful --toc-title tip when fallback title was used
+    out_rich = tmp_path / "cli_toc_tip.epub"
+    res_tip = runner.invoke(
+        app,
+        [
+            "pdf2epub",
+            str(synthetic_novel_pdf),
+            "-o",
+            str(out_rich),
+            "--lang",
+            "es",
+            "--tracking",
+            "plain",
+        ],
+    )
+    assert res_tip.exit_code == 0
+    assert "--toc-title" in res_tip.stdout
+
+    out_fixed = tmp_path / "cli_fixed_frontmatter.epub"
+    res_fix = runner.invoke(
+        app,
+        [
+            "fix",
+            str(out_epub),
+            "-o",
+            str(out_fixed),
+            "--toc-page",
+            "standalone",
+            "--toc-title",
+            "Índice",
+            "--title-page",
+            "--json",
+        ],
+    )
+    assert res_fix.exit_code == 0
+    fix_payload = json.loads(res_fix.stdout)
+    assert fix_payload["toc_page_title"] == "Índice"
+    assert fix_payload["toc_title_fallback_used"] is False
+    assert fix_payload["audit_after"]["is_valid"] is True
+
+
+def test_cli_forge_presets_and_overrides(
+    epub_with_repeated_images: Path,
+    tmp_path: Path,
+) -> None:
+    """forge CLI supports --preset (standard/kindle/pingu) and explicit flag overrides."""
+    out_pingu = tmp_path / "cli_preset_pingu.epub"
+    res_rich = runner.invoke(
+        app,
+        ["forge", str(epub_with_repeated_images), "-o", str(out_pingu), "--preset", "pingu"],
+    )
+    assert res_rich.exit_code == 0
+    assert "Preset: pingu" in res_rich.stdout
+    assert out_pingu.is_file()
+
+    out_override = tmp_path / "cli_preset_override.epub"
+    res_override = runner.invoke(
+        app,
+        [
+            "forge",
+            str(epub_with_repeated_images),
+            "-o",
+            str(out_override),
+            "--preset",
+            "pingu",
+            "--no-compress",
+            "--rotate-landscape",
+            "none",
+            "--lang",
+            "es",
+            "--json",
+        ],
+    )
+    assert res_override.exit_code == 0
+    payload = json.loads(res_override.stdout)
+    assert payload["preset"] == "pingu"
+    assert payload["compress_report"] is None
+    assert payload["clean_report"] is not None
+    assert payload["fix_report"]["toc_page_title"] == "Contenido"
+    assert payload["audit_after"]["is_valid"] is True

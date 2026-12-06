@@ -21,7 +21,11 @@ from pingu_epubforge.core.cover_utils import (
 )
 from pingu_epubforge.core.epub_io import EpubArchive, is_os_junk, resolve_output_path
 from pingu_epubforge.core.layout_utils import normalize_epub_layout
-from pingu_epubforge.core.models import FixAction, FixReport
+from pingu_epubforge.core.models import FixAction, FixReport, LandscapeRotateMode, TocPageMode
+from pingu_epubforge.core.toc_utils import (
+    apply_toc_page_mode_to_epub,
+    ensure_epub_title_page,
+)
 from pingu_epubforge.core.xml_utils import (
     OPF_NS,
     XLINK_NS,
@@ -459,8 +463,13 @@ def fix_epub(
     clean_toc: bool = False,
     cover_size: str | None = DEFAULT_COVER_SIZE,
     cover_image: Path | str | None = None,
-    fit_illustrations: bool = True,
+    fit_illustrations: bool = False,
+    rotate_landscape: LandscapeRotateMode | str = LandscapeRotateMode.NONE,
     normalize_layout: bool = False,
+    toc_page: TocPageMode | str = TocPageMode.NONE,
+    toc_title: str | None = None,
+    title_page: bool = False,
+    rebuild_inline_toc: bool | None = None,
 ) -> FixReport:
     """Apply safe, deterministic Kindle-compatibility repairs to an EPUB archive.
 
@@ -485,6 +494,23 @@ def fix_epub(
         A :class:`FixReport` detailing actions applied and before/after audits.
     """
     parse_cover_size(cover_size)
+    try:
+        resolved_toc_page = TocPageMode(toc_page)
+    except ValueError as exc:
+        valid_toc_modes = ", ".join(m.value for m in TocPageMode)
+        raise ValueError(
+            f"Invalid toc_page mode {toc_page!r}; expected one of: {valid_toc_modes}."
+        ) from exc
+    try:
+        resolved_rotate_landscape = LandscapeRotateMode(rotate_landscape)
+    except ValueError as exc:
+        valid_rot_modes = ", ".join(m.value for m in LandscapeRotateMode)
+        raise ValueError(
+            f"Invalid rotate_landscape mode {rotate_landscape!r}; "
+            f"expected one of: {valid_rot_modes}."
+        ) from exc
+    if rebuild_inline_toc is not None:
+        resolved_toc_page = TocPageMode.INLINE if rebuild_inline_toc else TocPageMode.NONE
     src = Path(input_path)
     dest = resolve_output_path(
         src,
@@ -700,12 +726,13 @@ def fix_epub(
             )
         )
 
-    # 9. Center standalone full-page illustrations and optionally fit portrait ratios
-    centered_count, fitted_count = normalize_epub_illustrations(
+    # 9. Center standalone full-page illustrations and optionally rotate/fit them
+    centered_count, adjusted_count = normalize_epub_illustrations(
         archive,
         opf_path,
         cover_size=cover_size,
         fit_portrait=fit_illustrations,
+        rotate_landscape=resolved_rotate_landscape,
     )
     if centered_count > 0:
         actions.append(
@@ -713,7 +740,7 @@ def fix_epub(
                 kind="align_illustrations",
                 description=(
                     f"Centered {centered_count} standalone illustration(s) "
-                    f"({fitted_count} portrait fitted to standard ratio)."
+                    f"({adjusted_count} rotated/fitted to 3:4 screen ratio)."
                 ),
             )
         )
@@ -732,6 +759,47 @@ def fix_epub(
                 )
             )
 
+    # 10b. Optional standalone title page creation (non-destructive if already present)
+    if title_page:
+        created_tp, tp_path = ensure_epub_title_page(archive, opf_path)
+        if created_tp and tp_path is not None:
+            actions.append(
+                FixAction(
+                    kind="add_title_page",
+                    description=f"Added centered standalone title page '{tp_path}'.",
+                    target=tp_path,
+                )
+            )
+
+    # 10c. Optional HTML TOC page rebuild / standalone creation
+    toc_page_title: str | None = None
+    toc_title_fallback_used = False
+    if resolved_toc_page is not TocPageMode.NONE:
+        toc_blocks, toc_linked, toc_page_title, toc_title_fallback_used, toc_files = (
+            apply_toc_page_mode_to_epub(
+                archive,
+                opf_path,
+                mode=resolved_toc_page,
+                toc_title=toc_title,
+            )
+        )
+        if toc_blocks > 0:
+            kind = (
+                "add_toc_page"
+                if resolved_toc_page is TocPageMode.STANDALONE
+                else "rebuild_inline_toc"
+            )
+            actions.append(
+                FixAction(
+                    kind=kind,
+                    description=(
+                        f"Processed {toc_blocks} HTML TOC block(s) ({toc_linked} entry link(s), "
+                        f"mode={resolved_toc_page.value}) across {len(toc_files)} XHTML file(s)."
+                    ),
+                    source=", ".join(toc_files),
+                )
+            )
+
     # 11. Repair EPUB 2/3 OPF schema compliance (properties / dcterms:modified / svg)
     _repair_opf_schema(archive, opf_path, actions)
 
@@ -745,4 +813,6 @@ def fix_epub(
         actions=actions,
         audit_before=audit_before,
         audit_after=audit_after,
+        toc_page_title=toc_page_title,
+        toc_title_fallback_used=toc_title_fallback_used,
     )

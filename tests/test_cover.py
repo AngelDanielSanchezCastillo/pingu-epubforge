@@ -210,7 +210,7 @@ def test_png_cover_converts_to_jpg_and_updates_svg_viewbox(
 def test_pdf_cover_found_within_first_5_pages_and_svg_illustration_alignment(
     tmp_path: Path,
 ) -> None:
-    """Cover on page 3 is detected; portrait illustrations fit 1:1.6; landscape stays uncropped."""
+    """Cover uses 1:1.6; illustrations keep native ratio or fit 3:4 screen when opted in."""
     pymupdf = pytest.importorskip("pymupdf")
 
     pdf_path = tmp_path / "frontmatter_and_illus.pdf"
@@ -235,12 +235,12 @@ def test_pdf_cover_found_within_first_5_pages_and_svg_illustration_alignment(
         (72, 160), "Lorem ipsum dolor sit amet, consectetur adipiscing elit.", fontsize=11
     )
 
-    # Page 5: Portrait illustration (1000x1420 -> ratio 1.42, close to 1.6 -> fitted!)
+    # Page 5: Portrait illustration (1000x1420 -> ratio 1.42)
     portrait_art = make_dummy_image_bytes(1000, 1420, (80, 120, 90), fmt="PNG", mode="RGB")
     p5 = doc.new_page(width=595, height=842)
     p5.insert_image(pymupdf.Rect(20, 40, 575, 800), stream=portrait_art)
 
-    # Page 6: Landscape/horizontal illustration (1200x700 -> NOT cropped, centered in SVG!)
+    # Page 6: Landscape/horizontal illustration (1200x700 -> NEVER cropped, centered in SVG!)
     landscape_art = make_dummy_image_bytes(1200, 700, (140, 90, 60), fmt="PNG", mode="RGB")
     p6 = doc.new_page(width=595, height=842)
     p6.insert_image(pymupdf.Rect(20, 200, 575, 530), stream=landscape_art)
@@ -248,43 +248,47 @@ def test_pdf_cover_found_within_first_5_pages_and_svg_illustration_alignment(
     doc.save(str(pdf_path))
     doc.close()
 
-    # 1. Default fit_illustrations=True
+    # 1. Default fit_illustrations=False: cover is 1:1.6, illustrations stay uncropped & centered
     rep = pdf_to_epub(pdf_path, output_path=tmp_path / "aligned.epub")
     assert rep.has_cover is True
+    assert rep.cover_dimensions is not None
+    assert abs((rep.cover_dimensions[1] / rep.cover_dimensions[0]) - 1.6) < 0.01
     assert rep.illustrations_kept == 2
     assert rep.audit_after.is_valid is True
 
     with zipfile.ZipFile(rep.output_path, "r") as zf:
         with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im1:
-            assert abs((im1.height / im1.width) - 1.6) < 0.01
+            assert im1.size == (1000, 1420)  # Portrait illustration preserved uncropped by default!
         with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_002.jpg"))) as im2:
             assert im2.size == (1200, 700)  # Horizontal artwork preserved uncropped!
+
+        illus1_html = zf.read("OEBPS/illustration_001.xhtml").decode("utf-8")
+        assert 'preserveAspectRatio="xMidYMid meet"' in illus1_html
+        assert 'viewBox="0 0 1000 1420"' in illus1_html
 
         illus2_html = zf.read("OEBPS/illustration_002.xhtml").decode("utf-8")
         assert 'preserveAspectRatio="xMidYMid meet"' in illus2_html
         assert 'viewBox="0 0 1200 700"' in illus2_html
 
-    # 2. Opt-out fit_illustrations=False leaves portrait illustration uncropped but SVG-centered
-    rep_nofit = pdf_to_epub(
+    # 2. Opt-in fit_illustrations=True fits portrait art to 3:4 screen standard (1:1.333), NOT 1:1.6
+    rep_fit = pdf_to_epub(
         pdf_path,
-        output_path=tmp_path / "nofit.epub",
-        fit_illustrations=False,
+        output_path=tmp_path / "fitted_screen.epub",
+        fit_illustrations=True,
     )
-    assert rep_nofit.audit_after.is_valid is True
-    with (
-        zipfile.ZipFile(rep_nofit.output_path, "r") as zf,
-        Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im1_nofit,
-    ):
-        assert im1_nofit.size == (1000, 1420)
-        illus1_html = zf.read("OEBPS/illustration_001.xhtml").decode("utf-8")
-        assert 'preserveAspectRatio="xMidYMid meet"' in illus1_html
+    assert rep_fit.audit_after.is_valid is True
+    with zipfile.ZipFile(rep_fit.output_path, "r") as zf:
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im1_fit:
+            assert abs((im1_fit.height / im1_fit.width) - (4 / 3)) < 0.01
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_002.jpg"))) as im2_fit:
+            assert im2_fit.size == (1200, 700)
 
 
 def test_fix_epub_centers_standalone_illustrations_and_fits_portrait_only(
     epub_builder: Callable[..., Path],
     tmp_path: Path,
 ) -> None:
-    """fix_epub centers standalone EPUB illustrations, fits portrait art, keeps landscape intact."""
+    """fix_epub centers illustrations uncropped by default; fit_illustrations=True uses 3:4."""
     portrait = make_dummy_image_bytes(1000, 1450, (70, 110, 150), fmt="JPEG", mode="RGB")
     landscape = make_dummy_image_bytes(1400, 900, (150, 90, 70), fmt="JPEG", mode="RGB")
     epub_path = epub_builder(
@@ -307,6 +311,7 @@ def test_fix_epub_centers_standalone_illustrations_and_fits_portrait_only(
         ],
     )
 
+    # Default fit_illustrations=False: centers cleanly, keeps original dimensions uncropped
     rep = fix_epub(epub_path, output_path=tmp_path / "aligned_epub.epub")
     assert rep.audit_after.is_valid is True
     assert any(a.kind == "align_illustrations" for a in rep.actions)
@@ -316,9 +321,18 @@ def test_fix_epub_centers_standalone_illustrations_and_fits_portrait_only(
         assert 'id="page_1"' in ch1
         assert "align-items: center" in ch1
         with Image.open(io.BytesIO(zf.read("OEBPS/images/port.jpg"))) as im_p:
-            assert abs((im_p.height / im_p.width) - 1.6) < 0.01
+            assert im_p.size == (1000, 1450)
         with Image.open(io.BytesIO(zf.read("OEBPS/images/land.jpg"))) as im_l:
             assert im_l.size == (1400, 900)
+
+    # Opt-in fit_illustrations=True: fits portrait to 3:4 screen ratio (1:1.333), landscape intact
+    rep_fit = fix_epub(epub_path, output_path=tmp_path / "fitted_epub.epub", fit_illustrations=True)
+    assert rep_fit.audit_after.is_valid is True
+    with zipfile.ZipFile(rep_fit.output_path, "r") as zf:
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/port.jpg"))) as im_p2:
+            assert abs((im_p2.height / im_p2.width) - (4 / 3)) < 0.01
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/land.jpg"))) as im_l2:
+            assert im_l2.size == (1400, 900)
 
 
 def test_fix_epub_upgrades_single_image_xhtml_to_centered_svg_and_accepts_external_tiff_cover(
@@ -510,3 +524,94 @@ def test_pdf_ignores_offpage_pasteboard_image_and_prefers_portrait_or_index(
             cover_page=2,
             cover_image_index=5,
         )
+
+
+def test_rotate_landscape_illustrations_pixel_orientation_and_epub_svg_update(
+    tmp_path: Path,
+) -> None:
+    """rotate_landscape='ccw'/'cw' rotates horizontal art 90 deg and updates SVG viewBox."""
+    from pingu_epubforge.core.cover_utils import rotate_landscape_image
+
+    # Synthetic 800x500 landscape image with RED top half and BLUE bottom half
+    img = Image.new("RGB", (800, 500), (0, 0, 255))
+    for y in range(250):
+        for x in range(800):
+            img.putpixel((x, y), (255, 0, 0))
+
+    # CCW (ROTATE_90): top (RED) moves to LEFT edge, dimensions become 500x800
+    ccw_img, did_ccw = rotate_landscape_image(img, "ccw")
+    assert did_ccw is True
+    assert ccw_img.size == (500, 800)
+    assert ccw_img.getpixel((10, 400)) == (255, 0, 0)
+    assert ccw_img.getpixel((490, 400)) == (0, 0, 255)
+
+    # CW (ROTATE_270): top (RED) moves to RIGHT edge, dimensions become 500x800
+    cw_img, did_cw = rotate_landscape_image(img, "cw")
+    assert did_cw is True
+    assert cw_img.size == (500, 800)
+    assert cw_img.getpixel((490, 400)) == (255, 0, 0)
+    assert cw_img.getpixel((10, 400)) == (0, 0, 255)
+
+    # End-to-end PDF conversion with rotate_landscape="ccw" + fit_illustrations=False and True
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "landscape_rotate.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Landscape Rotate Test", "author": "Example Author"})
+
+    cover_art = make_dummy_image_bytes(1000, 1400, (40, 60, 120), fmt="PNG", mode="RGB")
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=cover_art)
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 110), "Chapter 1", fontsize=18)
+    p2.insert_text((72, 150), "Prose before spread.", fontsize=11)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    p3 = doc.new_page(width=842, height=595)
+    p3.insert_image(pymupdf.Rect(20, 20, 822, 575), stream=buf.getvalue())
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. rotate_landscape="ccw" without fit -> 500x800 uncropped, SVG viewBox updated
+    rep_rot = pdf_to_epub(pdf_path, output_path=tmp_path / "rot_ccw.epub", rotate_landscape="ccw")
+    assert rep_rot.audit_after.is_valid is True
+    with zipfile.ZipFile(rep_rot.output_path, "r") as zf:
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im_rot:
+            assert im_rot.size == (500, 800)
+        illus_html = zf.read("OEBPS/illustration_001.xhtml").decode("utf-8")
+        assert 'viewBox="0 0 500 800"' in illus_html
+
+    # 2. rotate_landscape="cw" + fit_illustrations=True -> rotated AND fitted to 3:4 screen ratio
+    rep_rot_fit = pdf_to_epub(
+        pdf_path,
+        output_path=tmp_path / "rot_cw_fit.epub",
+        rotate_landscape="cw",
+        fit_illustrations=True,
+    )
+    assert rep_rot_fit.audit_after.is_valid is True
+    with (
+        zipfile.ZipFile(rep_rot_fit.output_path, "r") as zf,
+        Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im_rf,
+    ):
+        assert im_rf.height > im_rf.width
+        assert abs((im_rf.height / im_rf.width) - (4 / 3)) < 0.01
+
+    # 3. fix_epub on an already-SVG EPUB rotates landscape illustration and updates viewBox
+    rep_nonrot = pdf_to_epub(pdf_path, output_path=tmp_path / "base_nonrot.epub")
+    rep_fixed_rot = fix_epub(
+        rep_nonrot.output_path,
+        output_path=tmp_path / "fixed_rot_ccw.epub",
+        rotate_landscape="ccw",
+    )
+    assert rep_fixed_rot.audit_after.is_valid is True
+    with zipfile.ZipFile(rep_fixed_rot.output_path, "r") as zf:
+        with Image.open(io.BytesIO(zf.read("OEBPS/images/illustration_001.jpg"))) as im_fx:
+            assert im_fx.size == (500, 800)
+        fx_html = zf.read("OEBPS/illustration_001.xhtml").decode("utf-8")
+        assert 'viewBox="0 0 500 800"' in fx_html
+
+    # 4. Invalid rotate_landscape raises ValueError
+    with pytest.raises(ValueError, match="Invalid rotate_landscape mode"):
+        pdf_to_epub(pdf_path, output_path=tmp_path / "bad_rot.epub", rotate_landscape="upside")

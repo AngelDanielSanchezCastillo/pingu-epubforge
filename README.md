@@ -16,7 +16,7 @@ Designed for independent authors, small creators, and e-reader users who want re
 - **`fix`** — Safe, deterministic structural repair:
   - Normalizes non-ASCII / NFD filenames to collision-safe ASCII and updates all OPF, NCX, NAV, XHTML, and CSS `url(...)` references.
   - Automatically repairs broken `toc.ncx` / `nav.xhtml` targets and misaligned footnote back-links when the anchor ID exists uniquely in another chapter.
-  - Adds explicit `<?xml version="1.0" encoding="utf-8"?>` declarations, repairs malformed HTML4 tags, normalizes book covers to the standard `1600x2560` (`1:1.6`) Kindle/Apple Books proportion (configurable via `--cover-size WxH` or `--cover-size keep`), and optionally strips printed-PDF dot leaders (`--clean-toc`).
+  - Adds explicit `<?xml version="1.0" encoding="utf-8"?>` declarations, repairs malformed HTML4 tags, normalizes book covers to the standard `1600x2560` (`1:1.6`) Kindle/Apple Books proportion (configurable via `--cover-size WxH` or `--cover-size keep`), and optionally strips printed-PDF dot leaders (`--clean-toc`), adds a centered standalone title page (`--title-page`), or rebuilds/generates a clickable HTML TOC page (`--toc-page standalone|inline|none`, `--toc-title`).
   - Re-packages non-destructively (`book.fixed.epub` by default) and audits the output automatically.
 - **`compress`** — Smart image optimizer with target-size mode:
   - Inspects PNG alpha channels with Pillow: converts opaque PNGs (RGB or opaque RGBA) to collision-safe JPEGs while preserving genuinely transparent PNGs by default.
@@ -25,11 +25,11 @@ Designed for independent authors, small creators, and e-reader users who want re
   - Detects duplicate image payloads by SHA-256 (both repeated copies and single heavily referenced assets), with `--dry-run` preview and `--max-area-ratio` safeguard to protect full-page illustrations.
   - **Anchor-preserving DOM cleanup:** when removing empty wrappers like `<p id="page_12"><img .../></p>`, migrates the `id` attribute to the next sibling (or keeps a lightweight anchor) so `toc.ncx` chapter jumps never break.
 - **`metadata`** — View or edit Dublin Core and series metadata (`--title`, `--author`, `--lang`, `--publisher`, `--date`, `--description`, `--subject`, `--series`, `--series-index`, `--identifier`) non-destructively while keeping unspecified fields intact and syncing `toc.ncx` `<docTitle>`.
-- **`forge`** — One-command pipeline (`clean` → `fix` → `compress` + optional metadata overrides) with atomic output and automatic post-audit.
+- **`forge`** — One-command pipeline (`clean` → `metadata` → `fix` → `compress`) with atomic output, automatic post-audit, and named standardization presets (`--preset none|standard|kindle|pingu`). Explicit flags always override preset defaults.
 - **`pdf2epub`** *(optional `[pdf]` extra)* — Geometric PDF → reflowable EPUB converter:
   - Flexible cover resolution: supports `--cover-image <file>` (JPG, PNG, WebP, TIFF, BMP, GIF → JPEG), automatic sidecar detection next to the PDF (`manuscript.pdf` + `manuscript.tiff`), explicit `--cover-page N` (validating an image exists on that page), or automatic detection across the first 5 front-matter pages (`--cover-search-pages`), normalized to `1600x2560` (`1:1.6`) or custom `--cover-size` / `keep` / `--no-cover`.
-  - Renders dedicated illustration pages in centered full-page SVG wrappers so facing pages align cleanly in Apple Books & Kindle: gently fits near-standard portrait art (`--fit-illustrations`, opt out via `--no-fit-illustrations`) and keeps horizontal/landscape art uncropped and centered.
-  - Crops running header/footer margin zones, filters repeated logos and tiny icons, reconstructs wrapped paragraphs, detects chapters, and generates valid EPUB 2 + EPUB 3 navigation.
+  - Renders dedicated illustration pages in centered full-page SVG wrappers preserving original uncropped aspect ratios by default (opt-in `--fit-illustrations` crops portrait art to the `3:4` e-reader screen standard `1500x2000`, completely independent of the `1:1.6` bookshelf cover ratio; opt-in `--rotate-landscape ccw|cw` physically rotates horizontal spreads 90° for full-screen Kindle/Kobo viewing without ever rotating the cover).
+  - Crops running header/footer margin zones, filters repeated logos and tiny icons, merges same-visual-line text fragments, preserves wide letter-spaced typography via `--tracking css|plain|keep` (default `css` with CSS `letter-spacing`), builds a centered standalone `titlepage.xhtml` (`--title-page/--no-title-page`), and creates a dedicated clickable HTML TOC page (`--toc-page standalone|inline|none`, `--toc-title`) alongside valid EPUB 2 + EPUB 3 navigation and landmarks.
 
 ---
 
@@ -89,7 +89,10 @@ pingu-epubforge compress book.epub --max-mb 45 --max-height 2048
 pingu-epubforge clean book.epub --dry-run
 pingu-epubforge clean book.epub --min-repeats 5
 
-# 5. All-in-one pipeline: clean + fix + compress
+# 5. All-in-one pipeline: presets (explicit flags always override) or manual flags
+pingu-epubforge forge book.epub --preset kindle          # Full Kindle standardization (no rotation)
+pingu-epubforge forge book.epub --preset pingu --lang es # Author's signature preset (+ 90° CCW landscape spreads)
+pingu-epubforge forge book.epub --preset standard        # Universal Apple Books / Kobo (2:3 cover, no rotation)
 pingu-epubforge forge book.epub --max-mb 45 --clean-repeated --fix-kindle --clean-toc
 
 # 6. View or edit EPUB metadata (unspecified fields stay untouched)
@@ -97,8 +100,19 @@ pingu-epubforge metadata book.epub
 pingu-epubforge metadata book.epub --title "Book Title" --author "Author Name" --series "My Series" --series-index 1
 
 # 7. Convert a digitally typeset PDF into a reflowable EPUB (requires [pdf] extra)
-pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Chapter Collection" --author "Author Name" --lang en
+pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Chapter Collection" --author "Author Name" --lang en --toc-page standalone --tracking css
 ```
+
+### `forge` Presets
+
+> **Heads-up:** Presets actively standardize the output EPUB (non-destructively, writing `<name>.forged.epub` by default). Any explicit CLI flag or keyword argument always overrides the preset (for example `--preset pingu --rotate-landscape none` or `--preset kindle --no-title-page`).
+
+| Preset | Purpose | Key Modifications Applied |
+| --- | --- | --- |
+| `none` *(default)* | Conservative | Only `--fix-kindle` enabled; all other stages remain opt-in. |
+| `standard` | Universal (Apple Books / Kobo / tablets) | `--clean-repeated`, `--fix-kindle`, `--clean-toc`, `--normalize-layout`, `--title-page`, `--toc-page standalone`, `--cover-size 1600x2400` (2:3), `--compress --max-height 2048 --max-mb 45`. Keeps interior illustrations uncropped & unrotated. |
+| `kindle` | Send to Kindle (no rotation) | Same full standardization as `standard`, with `--cover-size 1600x2560` (1:1.6 Kindle bookshelf cover). Keeps interior illustrations uncropped & unrotated. |
+| `pingu` | Author's opinionated signature preset | Everything in `kindle` **plus** `--rotate-landscape ccw` (rotates horizontal/landscape interior spreads 90° CCW for full-screen Kindle/Kobo reading; never rotates the cover). |
 
 ---
 
@@ -116,12 +130,9 @@ print("Fixed output:", fixed.output_path, "valid:", fixed.audit_after.is_valid)
 cleaned = clean_epub("book.epub", dry_run=True, min_repeats=5)
 print("Repeated image groups found:", len(cleaned.candidates))
 
-forged = forge_epub(
-    "book.epub",
-    clean_repeated=True,
-    fix_kindle=True,
-    max_mb=45.0,
-)
+forged = forge_epub("book.epub", preset="kindle")
+# Or the author's opinionated preset (includes 90° CCW rotation of horizontal spreads):
+# forged = forge_epub("book.epub", preset="pingu", language="es")
 print(f"Saved {forged.saved_percent:.1f}% -> {forged.output_path}")
 ```
 
@@ -213,7 +224,10 @@ Once connected, open a chat in your AI app and ask things like:
 
 All operations are **non-destructive by default** (your original file stays untouched unless you explicitly ask to overwrite it).
 
-Exposed MCP tools: `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, `convert_pdf_to_epub`, `get_epub_metadata`, and `update_epub_metadata`.
+Exposed MCP 2.x capabilities:
+- **Tools (8):** `inspect_epub`, `fix_epub`, `compress_epub`, `clean_epub` (defaults to `dry_run=True`), `forge_epub`, `convert_pdf_to_epub`, `get_epub_metadata`, and `update_epub_metadata`.
+- **Resource (1):** `epubforge://guide/workflows` (complete workflow & options guide readable by any MCP client).
+- **Guided Prompts (3):** `prepare_epub_for_kindle`, `convert_pdf_to_epub_guided`, and `audit_and_fix_epub`.
 
 ### Alternative: Agent Skill (`SKILL.md`) — Zero Extra Dependencies
 

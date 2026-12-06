@@ -20,6 +20,7 @@ from lxml import etree
 from PIL import Image, UnidentifiedImageError
 
 from pingu_epubforge.core.epub_io import EpubArchive
+from pingu_epubforge.core.models import LandscapeRotateMode
 from pingu_epubforge.core.xml_utils import (
     OPF_NS,
     XLINK_NS,
@@ -32,6 +33,10 @@ from pingu_epubforge.core.xml_utils import (
 )
 
 DEFAULT_COVER_SIZE = "1600x2560"
+
+# Standard e-reader screen aspect ratio (3:4 = 1:1.333, matching Kindle Paperwhite/Scribe,
+# Kobo, and iPad/Apple Books reading screens) — distinct from the 1:1.6 bookshelf cover standard.
+DEFAULT_ILLUSTRATION_SCREEN_SIZE: tuple[int, int] = (1500, 2000)
 
 COVER_PRESETS: dict[str, tuple[int, int]] = {
     "kindle": (1600, 2560),
@@ -329,9 +334,12 @@ def render_centered_svg_page_xhtml(
         '  <style type="text/css">\n'
         "    @page { margin: 0; padding: 0; }\n"
         "    html, body, div {\n"
-        "      margin: 0; padding: 0; height: 100%; width: 100%; text-align: center;\n"
+        "      margin: 0; padding: 0; height: 100%; width: 100%;\n"
+        "      box-sizing: border-box; overflow: hidden; text-align: center;\n"
         "    }\n"
-        "    svg { display: block; width: 100%; height: 100%; }\n"
+        "    svg {\n"
+        "      display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%;\n"
+        "    }\n"
         "  </style>\n"
         "</head>\n"
         f"<body{body_id_attr}>\n"
@@ -350,19 +358,43 @@ def render_centered_svg_page_xhtml(
     return doc.encode("utf-8")
 
 
+def rotate_landscape_image(
+    image: Image.Image,
+    mode: LandscapeRotateMode | str = LandscapeRotateMode.NONE,
+    *,
+    min_aspect_ratio: float = 1.15,
+) -> tuple[Image.Image, bool]:
+    """Physically rotate a genuinely landscape image by 90 degrees when ``mode`` requests it.
+
+    Uses lossless Pillow pixel transposition (``ROTATE_90`` for ``ccw``, ``ROTATE_270`` for
+    ``cw``) rather than CSS transforms for 100% Kindle/Kobo/Apple Books compatibility.
+    Near-square or portrait images (``width < height * min_aspect_ratio``) are never rotated.
+    """
+    resolved = LandscapeRotateMode(mode)
+    if resolved is LandscapeRotateMode.NONE:
+        return image, False
+    width, height = image.size
+    if width < height * min_aspect_ratio:
+        return image, False
+    if resolved is LandscapeRotateMode.CCW:
+        return image.transpose(Image.Transpose.ROTATE_90), True
+    return image.transpose(Image.Transpose.ROTATE_270), True
+
+
 def fit_illustration_bytes(
     raw_bytes: bytes,
     *,
-    target_size: tuple[int, int] = (1600, 2560),
+    target_size: tuple[int, int] = DEFAULT_ILLUSTRATION_SCREEN_SIZE,
     max_ratio_tolerance: float = 0.22,
     quality: int = 85,
 ) -> tuple[bytes, int, int, bool]:
-    """Fit a portrait illustration close to ``target_size`` ratio, leaving wide/other art uncropped.
+    """Fit a portrait illustration close to the 3:4 screen ratio, leaving wide/other art uncropped.
 
     If the image is portrait (``height > width``) and its aspect ratio ``h / w`` is within
-    ``max_ratio_tolerance`` (default 22%) of ``target_h / target_w``, trims narrow white
-    borders and center-crops cleanly to match the standard page proportion so facing pages
-    align evenly. Landscape or significantly different aspect ratios are never cropped.
+    ``max_ratio_tolerance`` (default 22%) of ``target_h / target_w`` (default ``3:4`` e-reader
+    screen standard ``1500x2000``, distinct from the ``1:1.6`` bookshelf cover ratio), trims
+    narrow white borders and crops cleanly to match the reading screen proportion. Landscape or
+    significantly different aspect ratios are never cropped.
 
     Returns:
         ``(jpeg_bytes, width, height, was_fitted)``.
@@ -762,18 +794,21 @@ def _inspect_and_fit_illustration(
     *,
     target_size: tuple[int, int],
     fit_portrait: bool,
+    rotate_landscape: LandscapeRotateMode,
     quality: int,
     checked_images: set[str],
     large_image_dims: dict[str, tuple[int, int]],
     fitted_images: set[str],
+    rotated_images: set[str],
 ) -> tuple[int, int] | None:
-    """Return ``(w, h)`` if ``img_path`` is a large illustration, fitting portrait if enabled."""
+    """Return ``(w, h)`` if ``img_path`` is a large illustration, rotating/fitting if enabled."""
     if img_path in checked_images:
         return large_image_dims.get(img_path)
 
     checked_images.add(img_path)
     try:
         with Image.open(io.BytesIO(archive.files[img_path])) as opened:
+            opened.load()
             w, h = opened.size
             is_transparent_png = False
             if opened.mode in {"RGBA", "LA"}:
@@ -784,47 +819,77 @@ def _inspect_and_fit_illustration(
                     and isinstance(extrema[0], int | float)
                     and extrema[0] < 255
                 )
-        if min(w, h) >= 350 and (w * h) >= 200_000:
-            if fit_portrait and not is_transparent_png:
-                fitted_bytes, fw, fh, was_fitted = fit_illustration_bytes(
-                    archive.files[img_path],
-                    target_size=target_size,
-                    quality=quality,
+            elif opened.mode == "P" and "transparency" in opened.info:
+                extrema = opened.convert("RGBA").getchannel("A").getextrema()
+                is_transparent_png = (
+                    isinstance(extrema, tuple)
+                    and len(extrema) == 2
+                    and isinstance(extrema[0], int | float)
+                    and extrema[0] < 255
                 )
-                if was_fitted:
-                    archive.files[img_path] = fitted_bytes
-                    fitted_images.add(img_path)
-                    w, h = fw, fh
-            large_image_dims[img_path] = (w, h)
-            return (w, h)
+
+            if min(w, h) < 350 or (w * h) < 200_000:
+                return None
+
+            working_bytes = archive.files[img_path]
+            rotated_img, was_rotated = rotate_landscape_image(opened, rotate_landscape)
+            if was_rotated:
+                w, h = rotated_img.size
+                buf = io.BytesIO()
+                if is_transparent_png or posixpath.splitext(img_path.lower())[1] == ".png":
+                    rotated_img.save(buf, format="PNG", optimize=True)
+                else:
+                    rgb = rotated_img.convert("RGB") if rotated_img.mode != "RGB" else rotated_img
+                    rgb.save(buf, format="JPEG", quality=quality, optimize=True, progressive=False)
+                working_bytes = buf.getvalue()
+                archive.files[img_path] = working_bytes
+                rotated_images.add(img_path)
+
+        if fit_portrait and not is_transparent_png:
+            fitted_bytes, fw, fh, was_fitted = fit_illustration_bytes(
+                working_bytes,
+                target_size=target_size,
+                quality=quality,
+            )
+            if was_fitted:
+                archive.files[img_path] = fitted_bytes
+                fitted_images.add(img_path)
+                w, h = fw, fh
+        large_image_dims[img_path] = (w, h)
+        return (w, h)
     except (UnidentifiedImageError, OSError):
         return None
-    return None
 
 
 def normalize_epub_illustrations(
     archive: EpubArchive,
     opf_path: str | None,
     *,
-    cover_size: str | None = DEFAULT_COVER_SIZE,
-    fit_portrait: bool = True,
+    cover_size: str | None = None,
+    fit_portrait: bool = False,
+    rotate_landscape: LandscapeRotateMode | str = LandscapeRotateMode.NONE,
     quality: int = 85,
 ) -> tuple[int, int]:
-    """Center standalone full-page illustrations in an existing EPUB and fit portrait art.
+    """Center standalone full-page illustrations in an existing EPUB; optionally rotate/fit art.
 
     - Dedicated single-illustration XHTML pages (body has 1 large ``<img>`` and no prose)
       are upgraded to a full-page centered SVG wrapper (``preserveAspectRatio="xMidYMid meet"``)
       preserving all element ``id`` anchors, guaranteeing identical vertical + horizontal
       centering in Apple Books (single & two-page spreads) and Kindle.
+    - Existing single-SVG illustration pages also have their image rotated/fitted and their
+      ``viewBox`` + ``<image>`` dimensions updated when ``rotate_landscape`` or ``fit_portrait``
+      is enabled (never touching the book cover).
     - Standalone ``<p>``/``<div>`` image blocks inside multi-paragraph chapters receive clean
       centered flex styling with zero converter top-margin drift.
-    - When ``fit_portrait=True``, gently fits portrait illustrations within ±22% of the
-      target ratio (default ``1:1.6``); horizontal/landscape artwork is never cropped.
+    - By default (``fit_portrait=False``, ``rotate_landscape='none'``), original illustration
+      aspect ratios and orientations are preserved uncropped.
 
     Returns:
-        ``(centered_wrapper_count, fitted_image_count)``.
+        ``(centered_or_updated_count, fitted_or_rotated_image_count)``.
     """
-    target_size = parse_cover_size(cover_size) or (1600, 2560)
+    _ = cover_size  # Kept for signature compatibility; interior screens use 3:4 standard.
+    target_size = DEFAULT_ILLUSTRATION_SCREEN_SIZE
+    resolved_rotate = LandscapeRotateMode(rotate_landscape)
     cover_member = find_cover_member_path(opf_path, archive.files)
     opf_root = (
         parse_xml_lenient(archive.files[opf_path])
@@ -836,8 +901,10 @@ def normalize_epub_illustrations(
 
     centered_count = 0
     fitted_images: set[str] = set()
+    rotated_images: set[str] = set()
     checked_images: set[str] = set()
     large_image_dims: dict[str, tuple[int, int]] = {}
+    xlink_href_attr = f"{{{XLINK_NS}}}href"
 
     for member in list(archive.files.keys()):
         if not member.lower().endswith((".xhtml", ".html", ".htm")):
@@ -868,10 +935,12 @@ def normalize_epub_illustrations(
                         img_path,
                         target_size=target_size,
                         fit_portrait=fit_portrait,
+                        rotate_landscape=resolved_rotate,
                         quality=quality,
                         checked_images=checked_images,
                         large_image_dims=large_image_dims,
                         fitted_images=fitted_images,
+                        rotated_images=rotated_images,
                     )
                     if dims is not None:
                         title_el = next(
@@ -898,6 +967,47 @@ def normalize_epub_illustrations(
                         svg_upgraded_members.add(member)
                         centered_count += 1
                         continue
+
+        # Fast path 1b: existing single-SVG illustration page when rotate/fit is requested.
+        if (
+            (resolved_rotate is not LandscapeRotateMode.NONE or fit_portrait)
+            and len(body_svgs) == 1
+            and not body_imgs
+            and not body_text
+        ):
+            svg_el = body_svgs[0]
+            svg_images = [el for el in svg_el.iter() if local_name(el.tag) == "image"]
+            if len(svg_images) == 1:
+                svg_img = svg_images[0]
+                raw_href = (svg_img.get(xlink_href_attr) or svg_img.get("href") or "").strip()
+                if raw_href and not is_external_href(raw_href):
+                    img_path, _ = resolve_epub_path(member, raw_href)
+                    if (
+                        img_path in archive.files
+                        and img_path != cover_member
+                        and posixpath.splitext(img_path.lower())[1] in {".jpg", ".jpeg", ".png"}
+                    ):
+                        dims = _inspect_and_fit_illustration(
+                            archive,
+                            img_path,
+                            target_size=target_size,
+                            fit_portrait=fit_portrait,
+                            rotate_landscape=resolved_rotate,
+                            quality=quality,
+                            checked_images=checked_images,
+                            large_image_dims=large_image_dims,
+                            fitted_images=fitted_images,
+                            rotated_images=rotated_images,
+                        )
+                        if dims is not None and (
+                            img_path in rotated_images or img_path in fitted_images
+                        ):
+                            svg_el.set("viewBox", f"0 0 {dims[0]} {dims[1]}")
+                            svg_img.set("width", str(dims[0]))
+                            svg_img.set("height", str(dims[1]))
+                            archive.files[member] = serialize_xml_utf8(root)
+                            centered_count += 1
+                            continue
 
         # Path 2: standalone image blocks inside a multi-paragraph chapter XHTML.
         doc_changed = False
@@ -926,10 +1036,12 @@ def normalize_epub_illustrations(
                 img_path,
                 target_size=target_size,
                 fit_portrait=fit_portrait,
+                rotate_landscape=resolved_rotate,
                 quality=quality,
                 checked_images=checked_images,
                 large_image_dims=large_image_dims,
                 fitted_images=fitted_images,
+                rotated_images=rotated_images,
             )
             if dims is not None:
                 elem.set("style", _ILLUSTRATION_WRAPPER_STYLE)
@@ -959,4 +1071,4 @@ def normalize_epub_illustrations(
         if opf_updated:
             archive.files[opf_path] = serialize_xml_utf8(opf_root)
 
-    return centered_count, len(fitted_images)
+    return centered_count, len(fitted_images | rotated_images)

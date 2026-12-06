@@ -54,6 +54,14 @@ def test_agent_skill_frontmatter_and_sections() -> None:
         "metadata",
         "pdf2epub",
         "--dry-run",
+        "--toc-page",
+        "--toc-title",
+        "--title-page",
+        "--tracking",
+        "--rotate-landscape",
+        "--preset",
+        "pingu",
+        "epubforge://guide/workflows",
     ):
         assert keyword in body
 
@@ -206,3 +214,48 @@ def test_mcp_server_missing_sdk_raises_actionable_error(monkeypatch: pytest.Monk
 
     with pytest.raises(ImportError, match=r"pingu-epubforge\[mcp\]"):
         create_mcp_server()
+
+
+def test_mcp_server_exposes_workflow_resource_prompts_and_v020_schemas() -> None:
+    """MCP 2.x exposes workflow guide resource, guided prompts, and synced v0.2.0 parameters."""
+    pytest.importorskip("mcp")
+    server = create_mcp_server()
+
+    async def _inspect_server() -> tuple[Any, Any, Any, Any, Any]:
+        tools = await server.list_tools()
+        resources = await server.list_resources()
+        guide = await server.read_resource("epubforge://guide/workflows")
+        prompts = await server.list_prompts()
+        pdf_prompt = await server.get_prompt(
+            "convert_pdf_to_epub_guided", {"pdf_path": "book.pdf", "language": "es"}
+        )
+        return tools, resources, guide, prompts, pdf_prompt
+
+    tools, resources, guide, prompts, pdf_prompt = asyncio.run(_inspect_server())
+
+    tools_by_name = {tool.name: tool for tool in tools}
+    pdf_props = tools_by_name["convert_pdf_to_epub"].input_schema["properties"]
+    for param in ("toc_page", "toc_title", "title_page", "tracking", "rotate_landscape"):
+        assert param in pdf_props
+
+    for tool_name in ("fix_epub", "forge_epub"):
+        props = tools_by_name[tool_name].input_schema["properties"]
+        for param in ("toc_page", "toc_title", "title_page", "rotate_landscape"):
+            assert param in props
+    assert "preset" in tools_by_name["forge_epub"].input_schema["properties"]
+
+    resource_uris = {str(res.uri) for res in resources}
+    assert "epubforge://guide/workflows" in resource_uris
+    guide_text = "".join(str(getattr(item, "content", item)) for item in guide)
+    assert "toc_page" in guide_text
+    assert "tracking" in guide_text
+    assert "rotate_landscape" in guide_text
+    assert "pingu" in guide_text
+
+    prompt_names = {p.name for p in prompts}
+    assert {
+        "prepare_epub_for_kindle",
+        "convert_pdf_to_epub_guided",
+        "audit_and_fix_epub",
+    }.issubset(prompt_names)
+    assert pdf_prompt.messages

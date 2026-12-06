@@ -21,6 +21,7 @@ from PIL import Image, UnidentifiedImageError
 
 from pingu_epubforge.core.cover_utils import (
     DEFAULT_COVER_SIZE,
+    DEFAULT_ILLUSTRATION_SCREEN_SIZE,
     find_sidecar_cover_image,
     fit_illustration_bytes,
     load_external_cover_bytes,
@@ -28,9 +29,28 @@ from pingu_epubforge.core.cover_utils import (
     parse_cover_size,
     render_centered_svg_page_xhtml,
     render_cover_xhtml,
+    rotate_landscape_image,
 )
 from pingu_epubforge.core.epub_io import EPUB_MIMETYPE_BYTES, EpubArchive
-from pingu_epubforge.core.models import PdfConvertReport
+from pingu_epubforge.core.models import (
+    LandscapeRotateMode,
+    PdfConvertReport,
+    TocPageMode,
+    TrackingMode,
+)
+from pingu_epubforge.core.toc_utils import (
+    FRONTMATTER_CSS,
+    ChapterTarget,
+    InlineTocEntry,
+    is_inline_toc_heading,
+    is_toc_entry_line,
+    link_toc_entries,
+    parse_toc_entry_line,
+    render_inline_toc_html,
+    render_standalone_toc_xhtml,
+    render_title_page_xhtml,
+    resolve_toc_title,
+)
 from pingu_epubforge.tools.auditor import audit_epub
 
 _NUMBERED_CHAPTER_RE = re.compile(
@@ -41,12 +61,16 @@ _NUMBERED_CHAPTER_RE = re.compile(
 _STANDALONE_SECTION_RE = re.compile(
     r"^(?:prologue|pr[óo]logo|epilogue|ep[íi]logo|interlude|interludio|"
     r"afterword|postfacio|preface|prefacio|appendix|ap[ée]ndice|"
-    r"introduction|introducci[óo]n|extra)(?:\s*[:\-—].{0,70})?$",
+    r"introduction|introducci[óo]n|extra)"
+    r"(?:\s+(?:[0-9]+|[ivxlcdm]+))?(?:\s*[:\-—].{0,70})?$",
     re.IGNORECASE,
 )
 _SENTENCE_END_CHARS = (".", "!", "?", "…", '"', "”", "»", "’", "'", ")", "]")
 _PDF_DATE_RE = re.compile(r"(?:D:)?(\d{4})(\d{2})?(\d{2})?")
 _EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_SINGLE_LETTER_WORDS = frozenset({"a", "e", "o", "u", "y", "i"})
+_TRACKED_RUN_RE = re.compile(r"(?<![^\W\d_])([^\W\d_](?: [^\W\d_]){2,})(?![^\W\d_])")
+_TWO_LETTER_TRACKED_RE = re.compile(r"^([^\W\d_]) ([^\W\d_])$")
 
 
 def _sanitize_pdf_author(raw_author: str | None) -> str:
@@ -77,7 +101,8 @@ def _parse_pdf_iso_date(raw_date: str | None) -> str | None:
         return None
 
 
-_DEFAULT_CSS = """\
+_DEFAULT_CSS = (
+    """\
 body {
   font-family: Georgia, "Times New Roman", serif;
   line-height: 1.55;
@@ -108,7 +133,21 @@ h1 + p, h2 + p {
   max-height: 95vh;
   height: auto;
 }
+p.tracked {
+  letter-spacing: 0.22em;
+  text-indent: 0;
+}
 """
+    + FRONTMATTER_CSS
+)
+
+# XML 1.0 forbids ASCII control characters except TAB (0x09), LF (0x0A), and CR (0x0D).
+_XML_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _sanitize_xml_text(text: str) -> str:
+    """Strip XML 1.0 forbidden control characters that PyMuPDF may emit from PDF fonts."""
+    return _XML_FORBIDDEN_CTRL_RE.sub("", text)
 
 
 @dataclass(frozen=True)
@@ -123,6 +162,8 @@ class _TextLine:
     text: str
     font_size: float
     is_bold: bool
+    is_italic: bool = False
+    is_tracked: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,13 +210,42 @@ class _ImageAsset:
     is_cover: bool = False
 
 
+@dataclass(frozen=True)
+class _TrackedParagraph:
+    """Normalized wide-tracked line rendered with CSS ``letter-spacing``."""
+
+    text: str
+
+
+@dataclass
+class _InlineTocBlock:
+    """Reconstructed printed Table of Contents block within a chapter."""
+
+    heading: str | None
+    entries: list[InlineTocEntry]
+
+
 @dataclass
 class _ChapterDraft:
-    """Mutable draft accumulating reconstructed paragraphs for a single chapter."""
+    """Mutable draft accumulating reconstructed blocks for a single chapter."""
 
     title: str
-    paragraphs: list[str] = field(default_factory=list)
+    blocks: list[str | _TrackedParagraph | _InlineTocBlock] = field(default_factory=list)
     in_toc: bool = True
+    from_heading: bool = False
+    show_heading: bool | None = None
+    heading_is_bold: bool | None = None
+    heading_is_italic: bool = False
+    heading_is_tracked: bool = False
+
+
+@dataclass
+class _PendingChapter:
+    """Chapter draft awaiting final XHTML rendering once all chapter targets are known."""
+
+    item_id: str
+    filename: str
+    draft: _ChapterDraft
 
 
 def _import_pymupdf() -> ModuleType:
@@ -214,14 +284,17 @@ def _prepare_illustration_bytes(
     raw_bytes: bytes,
     *,
     jpeg_quality: int = 85,
-    fit_portrait: bool = True,
-    target_size: tuple[int, int] = (1600, 2560),
+    fit_portrait: bool = False,
+    rotate_landscape: LandscapeRotateMode = LandscapeRotateMode.NONE,
+    target_size: tuple[int, int] = DEFAULT_ILLUSTRATION_SCREEN_SIZE,
 ) -> tuple[bytes, str, str, int, int]:
     """Normalize an extracted illustration to JPEG (or PNG if transparent) with dimensions.
 
-    When ``fit_portrait`` is ``True``, portrait illustrations whose aspect ratio is close
-    to ``target_size`` are gently fitted to match full-page proportion so facing pages align
-    evenly; horizontal/landscape or transparent artwork is never cropped.
+    When ``rotate_landscape`` is ``ccw`` or ``cw``, genuinely landscape illustrations
+    (``width / height >= 1.15``) are physically rotated 90 degrees so they fill portrait
+    e-reader screens (Kindle/Kobo) when turned sideways. By default (``fit_portrait=False``),
+    preserves the uncropped aspect ratio; when ``fit_portrait=True``, portrait illustrations
+    close to the ``3:4`` screen standard (``1500x2000``) are gently fitted to that ratio.
 
     Returns:
         ``(encoded_bytes, extension, media_type, width, height)``.
@@ -229,23 +302,254 @@ def _prepare_illustration_bytes(
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             img.load()
-            if _has_real_transparency(img):
+            has_alpha = _has_real_transparency(img)
+            working_img, was_rotated = rotate_landscape_image(img, rotate_landscape)
+
+            if has_alpha:
                 buf = io.BytesIO()
-                img.save(buf, format="PNG", optimize=True)
-                return buf.getvalue(), ".png", "image/png", img.size[0], img.size[1]
+                working_img.save(buf, format="PNG", optimize=True)
+                return buf.getvalue(), ".png", "image/png", working_img.size[0], working_img.size[1]
+
             if fit_portrait:
+                fit_input = raw_bytes
+                if was_rotated:
+                    tmp_buf = io.BytesIO()
+                    rgb_rot = (
+                        working_img.convert("RGB") if working_img.mode != "RGB" else working_img
+                    )
+                    rgb_rot.save(
+                        tmp_buf,
+                        format="PNG",
+                        optimize=False,
+                    )
+                    fit_input = tmp_buf.getvalue()
                 fitted_bytes, fw, fh, _ = fit_illustration_bytes(
-                    raw_bytes,
+                    fit_input,
                     target_size=target_size,
                     quality=jpeg_quality,
                 )
                 return fitted_bytes, ".jpg", "image/jpeg", fw, fh
-            rgb = img.convert("RGB") if img.mode != "RGB" else img
+
+            rgb = working_img.convert("RGB") if working_img.mode != "RGB" else working_img
             buf = io.BytesIO()
             rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=False)
             return buf.getvalue(), ".jpg", "image/jpeg", rgb.size[0], rgb.size[1]
     except (UnidentifiedImageError, OSError):
-        return raw_bytes, ".jpg", "image/jpeg", 1600, 2560
+        return raw_bytes, ".jpg", "image/jpeg", 1500, 2000
+
+
+def _collapse_tracked_run(run: str) -> tuple[str, bool]:
+    """Collapse a single-spaced sequence of single Unicode letters caused by wide tracking.
+
+    Returns ``(text, collapsed)`` while protecting valid single-letter words (e.g. Spanish
+    ``y``, ``o``, ``a``, ``e``, ``u``; English ``I``, ``a``) and short uppercase initials
+    (e.g. ``J K``, ``J R R``).
+    """
+    letters = run.split(" ")
+    if len(letters) < 3:
+        return run, False
+
+    if all(ch.lower() in _SINGLE_LETTER_WORDS for ch in letters):
+        return run, False
+
+    if all(ch.isupper() for ch in letters):
+        # Require >= 4 letters for all-caps tracked runs to protect 2-3 letter initials/acronyms.
+        if len(letters) < 4:
+            return run, False
+        return "".join(letters), True
+
+    # Mixed-case or lowercase run: preserve word boundary on lower->Upper transitions
+    # when at least 2 tracked letters exist on each side (e.g. "B e t a R e a d e r").
+    out: list[str] = []
+    n = len(letters)
+    for idx, ch in enumerate(letters):
+        if (
+            idx >= 2
+            and (n - idx) >= 2
+            and letters[idx - 1].islower()
+            and ch.isupper()
+            and letters[idx + 1].islower()
+        ):
+            out.append(" ")
+        out.append(ch)
+    return "".join(out), True
+
+
+def _normalize_tracked_text_with_flag(text: str) -> tuple[str, bool]:
+    """Normalize wide letter-spaced (tracked) text while preserving normal prose & initials.
+
+    Returns ``(normalized_text, was_tracked)``.
+    """
+    if not text or " " not in text:
+        return text.strip(), False
+
+    raw_segments = re.split(r" {2,}", text.strip())
+    processed: list[str] = []
+    any_tracked = False
+
+    for seg in raw_segments:
+        seg_tracked = False
+
+        def _replace(match: re.Match[str]) -> str:
+            nonlocal seg_tracked
+            collapsed, changed = _collapse_tracked_run(match.group(1))
+            if changed:
+                seg_tracked = True
+            return collapsed
+
+        updated = _TRACKED_RUN_RE.sub(_replace, seg)
+        if seg_tracked:
+            any_tracked = True
+        processed.append(updated)
+
+    # On lines that already contain a confirmed tracked run, also collapse 2-letter tracked
+    # segments (e.g. "e n", "d e", "o f") separated by multi-space word gaps.
+    if any_tracked and len(processed) > 1:
+        refined: list[str] = []
+        for seg in processed:
+            pair = _TWO_LETTER_TRACKED_RE.match(seg.strip())
+            if pair is not None:
+                c1, c2 = pair.group(1), pair.group(2)
+                if c1.lower() not in _SINGLE_LETTER_WORDS or c2.lower() not in _SINGLE_LETTER_WORDS:
+                    refined.append(f"{c1}{c2}")
+                    continue
+            refined.append(seg)
+        processed = refined
+
+    return re.sub(r"\s+", " ", " ".join(processed)).strip(), any_tracked
+
+
+def _normalize_tracked_text(text: str) -> str:
+    """Normalize wide letter-spaced (tracked) text while preserving normal prose & initials."""
+    normalized, _ = _normalize_tracked_text_with_flag(text)
+    return normalized
+
+
+def _apply_tracking_mode(raw_text: str, tracking: TrackingMode) -> tuple[str, bool]:
+    """Apply ``tracking`` mode to a reconstructed visual line, returning ``(text, use_css)``."""
+    if tracking is TrackingMode.KEEP:
+        return re.sub(r"\s+", " ", raw_text).strip(), False
+    normalized, was_tracked = _normalize_tracked_text_with_flag(raw_text)
+    return normalized, (was_tracked and tracking is TrackingMode.CSS)
+
+
+def _same_visual_line(a: _TextLine, b: _TextLine) -> bool:
+    """Return ``True`` if two fragments share the same visual line without vertical stacking."""
+    h_a = max(1.0, a.y1 - a.y0)
+    h_b = max(1.0, b.y1 - b.y0)
+    min_h = min(h_a, h_b)
+
+    overlap_y = min(a.y1, b.y1) - max(a.y0, b.y0)
+    if overlap_y / min_h < 0.50:
+        return False
+
+    cy_a = (a.y0 + a.y1) / 2.0
+    cy_b = (b.y0 + b.y1) / 2.0
+    if abs(cy_a - cy_b) > 0.45 * min_h:
+        return False
+
+    # Prevent merging stacked lines (e.g. small label directly above larger text) that overlap
+    # horizontally; allow tiny negative kerning overlaps between adjacent fragments.
+    left, right = (a, b) if a.x0 <= b.x0 else (b, a)
+    ref_size = max(1.0, min(left.font_size, right.font_size))
+    return right.x0 >= left.x1 - 0.35 * ref_size
+
+
+def _merge_visual_line_fragments(
+    fragments: list[_TextLine],
+    *,
+    tracking: TrackingMode = TrackingMode.CSS,
+) -> list[_TextLine]:
+    """Group and merge horizontal fragments sharing the same visual line, left to right."""
+    if not fragments:
+        return []
+
+    ordered = sorted(fragments, key=lambda ln: ((ln.y0 + ln.y1) / 2.0, ln.x0))
+    clusters: list[list[_TextLine]] = []
+
+    for frag in ordered:
+        placed = False
+        for cluster in reversed(clusters):
+            if all(_same_visual_line(existing, frag) for existing in cluster):
+                cluster.append(frag)
+                placed = True
+                break
+        if not placed:
+            clusters.append([frag])
+
+    merged: list[_TextLine] = []
+    for cluster in clusters:
+        cluster.sort(key=lambda ln: ln.x0)
+        if len(cluster) == 1:
+            only = cluster[0]
+            cleaned, use_css = _apply_tracking_mode(only.text, tracking)
+            if cleaned:
+                merged.append(
+                    _TextLine(
+                        page_idx=only.page_idx,
+                        x0=only.x0,
+                        y0=only.y0,
+                        x1=only.x1,
+                        y1=only.y1,
+                        text=cleaned,
+                        font_size=only.font_size,
+                        is_bold=only.is_bold,
+                        is_italic=only.is_italic,
+                        is_tracked=use_css,
+                    )
+                )
+            continue
+
+        # Detect single-character tracked clusters so wide inter-word gaps stay distinguishable.
+        single_char_count = sum(1 for item in cluster if len(item.text.strip()) == 1)
+        is_tracked_cluster = single_char_count >= 3 and (single_char_count / len(cluster)) >= 0.6
+        positive_gaps = [
+            curr.x0 - prev.x1
+            for prev, curr in zip(cluster, cluster[1:], strict=False)
+            if (curr.x0 - prev.x1) > 0.0
+        ]
+        median_gap = statistics.median(positive_gaps) if positive_gaps else 0.0
+
+        pieces: list[str] = [cluster[0].text]
+        for prev, curr in zip(cluster, cluster[1:], strict=False):
+            dx = curr.x0 - prev.x1
+            ref_size = max(1.0, min(prev.font_size, curr.font_size))
+            if prev.text.endswith(" ") or curr.text.startswith(" ") or dx <= ref_size * 0.18:
+                sep = ""
+            elif is_tracked_cluster and median_gap > 0.0 and dx >= median_gap * 1.65:
+                sep = "  "
+            else:
+                sep = " "
+            pieces.append(sep)
+            pieces.append(curr.text)
+
+        merged_text, use_css = _apply_tracking_mode("".join(pieces), tracking)
+        if not merged_text:
+            continue
+
+        total_weight = sum(max(1, len(item.text.strip())) for item in cluster)
+        avg_font_size = (
+            sum(item.font_size * max(1, len(item.text.strip())) for item in cluster) / total_weight
+        )
+        bold_weight = sum(max(1, len(item.text.strip())) for item in cluster if item.is_bold)
+        italic_weight = sum(max(1, len(item.text.strip())) for item in cluster if item.is_italic)
+        merged.append(
+            _TextLine(
+                page_idx=cluster[0].page_idx,
+                x0=min(item.x0 for item in cluster),
+                y0=min(item.y0 for item in cluster),
+                x1=max(item.x1 for item in cluster),
+                y1=max(item.y1 for item in cluster),
+                text=merged_text,
+                font_size=avg_font_size,
+                is_bold=(bold_weight / total_weight) >= 0.6,
+                is_italic=(italic_weight / total_weight) >= 0.6,
+                is_tracked=use_css,
+            )
+        )
+
+    merged.sort(key=lambda ln: (round(ln.y0, 1), ln.x0))
+    return merged
 
 
 def _extract_page_lines(
@@ -256,8 +560,9 @@ def _extract_page_lines(
     margin_bottom_ratio: float,
     margin_left_ratio: float,
     margin_right_ratio: float,
+    tracking: TrackingMode = TrackingMode.CSS,
 ) -> list[_TextLine]:
-    """Extract cropped text lines and typography metrics from a PDF page."""
+    """Extract cropped visual text lines and typography metrics from a PDF page."""
     rect = page.rect
     page_w = float(rect.width)
     page_h = float(rect.height)
@@ -267,27 +572,28 @@ def _extract_page_lines(
     crop_right = page_w * (1.0 - margin_right_ratio)
 
     text_dict = page.get_text("dict")
-    lines: list[_TextLine] = []
+    raw_fragments: list[_TextLine] = []
 
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
-            bbox = line.get("bbox")
-            if not bbox or len(bbox) != 4:
-                continue
-            x0, y0, x1, y1 = (float(v) for v in bbox)
-            cy = (y0 + y1) / 2.0
-            if cy < crop_top or cy > crop_bottom or x1 < crop_left or x0 > crop_right:
+            line_bbox = line.get("bbox")
+            if not line_bbox or len(line_bbox) != 4:
                 continue
 
             parts: list[str] = []
             weighted_size = 0.0
             total_chars = 0
             bold_chars = 0
+            italic_chars = 0
+            vis_x0: float | None = None
+            vis_y0: float | None = None
+            vis_x1: float | None = None
+            vis_y1: float | None = None
 
             for span in line.get("spans", []):
-                span_text = str(span.get("text", ""))
+                span_text = _sanitize_xml_text(str(span.get("text", "")))
                 if not span_text:
                     continue
                 parts.append(span_text)
@@ -300,12 +606,35 @@ def _extract_page_lines(
                     total_chars += stripped_len
                     if (flags & 16) or "bold" in font_name:
                         bold_chars += stripped_len
+                    if (flags & 2) or "italic" in font_name or "oblique" in font_name:
+                        italic_chars += stripped_len
+                    sbbox = span.get("bbox")
+                    if sbbox and len(sbbox) == 4:
+                        sx0, sy0, sx1, sy1 = (float(v) for v in sbbox)
+                        vis_x0 = sx0 if vis_x0 is None else min(vis_x0, sx0)
+                        vis_y0 = sy0 if vis_y0 is None else min(vis_y0, sy0)
+                        vis_x1 = sx1 if vis_x1 is None else max(vis_x1, sx1)
+                        vis_y1 = sy1 if vis_y1 is None else max(vis_y1, sy1)
 
             full_text = "".join(parts).strip()
             if not full_text or total_chars == 0:
                 continue
 
-            lines.append(
+            if (
+                vis_x0 is not None
+                and vis_y0 is not None
+                and vis_x1 is not None
+                and vis_y1 is not None
+            ):
+                x0, y0, x1, y1 = vis_x0, vis_y0, vis_x1, vis_y1
+            else:
+                x0, y0, x1, y1 = (float(v) for v in line_bbox)
+
+            cy = (y0 + y1) / 2.0
+            if cy < crop_top or cy > crop_bottom or x1 < crop_left or x0 > crop_right:
+                continue
+
+            raw_fragments.append(
                 _TextLine(
                     page_idx=page_idx,
                     x0=x0,
@@ -315,11 +644,11 @@ def _extract_page_lines(
                     text=full_text,
                     font_size=weighted_size / total_chars,
                     is_bold=(bold_chars / total_chars) >= 0.6,
+                    is_italic=(italic_chars / total_chars) >= 0.6,
                 )
             )
 
-    lines.sort(key=lambda ln: (round(ln.y0, 1), ln.x0))
-    return lines
+    return _merge_visual_line_fragments(raw_fragments, tracking=tracking)
 
 
 def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlacement]:
@@ -383,6 +712,8 @@ def _is_chapter_heading(
     text = line.text.strip()
     if not text or len(text) > 90 or text.endswith((",", ";")):
         return False
+    if is_toc_entry_line(text):
+        return False
 
     larger_font = line.font_size >= median_body_size * heading_size_ratio
     slightly_larger_or_bold = line.font_size >= median_body_size * 1.12 or line.is_bold
@@ -413,14 +744,22 @@ def _join_wrapped_text(current: str, next_text: str) -> str:
 
 def _render_chapter_xhtml(
     title: str,
-    paragraphs: list[str],
+    blocks: Sequence[str | _TrackedParagraph | _InlineTocBlock],
     *,
     anchor_id: str,
     show_heading: bool = True,
     language: str = "en",
 ) -> bytes:
     """Render a clean reflowable EPUB 3.0 XHTML5 chapter document."""
-    p_html = "\n".join(f"  <p>{escape(p)}</p>" for p in paragraphs)
+    body_parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, _InlineTocBlock):
+            body_parts.append(render_inline_toc_html(block.entries, heading=block.heading))
+        elif isinstance(block, _TrackedParagraph):
+            body_parts.append(f'  <p class="tracked">{escape(block.text)}</p>')
+        else:
+            body_parts.append(f"  <p>{escape(block)}</p>")
+    p_html = "\n".join(body_parts)
     heading_line = f'  <h1 id="{escape(anchor_id)}">{escape(title)}</h1>\n' if show_heading else ""
     lang_esc = escape(language or "en")
     doc = (
@@ -596,13 +935,35 @@ def _render_ncx(title: str, book_id: str, sections: list[_SpineSection]) -> byte
     return xml.encode("utf-8")
 
 
-def _render_nav(title: str, sections: list[_SpineSection], *, language: str = "en") -> bytes:
-    """Render strict EPUB 3.0 ``nav.xhtml``."""
+def _render_nav(
+    title: str,
+    sections: list[_SpineSection],
+    *,
+    language: str = "en",
+    toc_heading: str = "Table of Contents",
+    landmarks: Sequence[tuple[str, str, str]] = (),
+) -> bytes:
+    """Render strict EPUB 3.0 ``nav.xhtml`` with optional semantic landmarks."""
     toc_sections = [s for s in sections if s.in_toc] or sections[:1]
     items = "\n".join(
         f'        <li><a href="{escape(sec.filename)}">{escape(sec.title)}</a></li>'
         for sec in toc_sections
     )
+    landmarks_block = ""
+    if landmarks:
+        lm_items = "\n".join(
+            f'        <li><a epub:type="{escape(lm_type)}" href="{escape(href)}">'
+            f"{escape(label)}</a></li>"
+            for lm_type, href, label in landmarks
+        )
+        landmarks_block = (
+            '\n  <nav epub:type="landmarks" id="landmarks">\n'
+            "    <h2>Landmarks</h2>\n"
+            "    <ol>\n"
+            f"{lm_items}\n"
+            "    </ol>\n"
+            "  </nav>"
+        )
     lang_esc = escape(language or "en")
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -614,11 +975,12 @@ def _render_nav(title: str, sections: list[_SpineSection], *, language: str = "e
         "</head>\n"
         "<body>\n"
         '  <nav epub:type="toc" id="toc">\n'
-        "    <h1>Table of Contents</h1>\n"
+        f"    <h1>{escape(toc_heading)}</h1>\n"
         "    <ol>\n"
         f"{items}\n"
         "    </ol>\n"
-        "  </nav>\n"
+        "  </nav>"
+        f"{landmarks_block}\n"
         "</body>\n"
         "</html>\n"
     )
@@ -654,7 +1016,13 @@ def pdf_to_epub(
     cover_page: int | None = None,
     cover_image_index: int | None = None,
     cover_image: Path | str | None = None,
-    fit_illustrations: bool = True,
+    fit_illustrations: bool = False,
+    rotate_landscape: LandscapeRotateMode | str = LandscapeRotateMode.NONE,
+    toc_page: TocPageMode | str = TocPageMode.STANDALONE,
+    toc_title: str | None = None,
+    title_page: bool = True,
+    rebuild_inline_toc: bool | None = None,
+    tracking: TrackingMode | str = TrackingMode.CSS,
 ) -> PdfConvertReport:
     """Convert a digitally typeset PDF into a clean, reflowable EPUB archive.
 
@@ -706,8 +1074,33 @@ def pdf_to_epub(
         raise ValueError("cover_page is 1-based and must be at least 1.")
     if cover_image_index is not None and cover_image_index < 1:
         raise ValueError("cover_image_index is 1-based and must be at least 1.")
+    try:
+        resolved_tracking = TrackingMode(tracking)
+    except ValueError as exc:
+        valid_modes = ", ".join(m.value for m in TrackingMode)
+        raise ValueError(
+            f"Invalid tracking mode {tracking!r}; expected one of: {valid_modes}."
+        ) from exc
+    try:
+        resolved_toc_page = TocPageMode(toc_page)
+    except ValueError as exc:
+        valid_toc_modes = ", ".join(m.value for m in TocPageMode)
+        raise ValueError(
+            f"Invalid toc_page mode {toc_page!r}; expected one of: {valid_toc_modes}."
+        ) from exc
+    try:
+        resolved_rotate_landscape = LandscapeRotateMode(rotate_landscape)
+    except ValueError as exc:
+        valid_rot_modes = ", ".join(m.value for m in LandscapeRotateMode)
+        raise ValueError(
+            f"Invalid rotate_landscape mode {rotate_landscape!r}; "
+            f"expected one of: {valid_rot_modes}."
+        ) from exc
+    if rebuild_inline_toc is not None:
+        resolved_toc_page = TocPageMode.INLINE if rebuild_inline_toc else TocPageMode.NONE
+    detect_printed_toc = resolved_toc_page in {TocPageMode.STANDALONE, TocPageMode.INLINE}
     parsed_cover_size = parse_cover_size(cover_size)
-    illus_target_size = parsed_cover_size or (1600, 2560)
+    illus_target_size = DEFAULT_ILLUSTRATION_SCREEN_SIZE
 
     src = Path(input_path)
     if not src.is_file():
@@ -752,6 +1145,7 @@ def pdf_to_epub(
                 margin_bottom_ratio=margin_bottom_ratio,
                 margin_left_ratio=margin_left_ratio,
                 margin_right_ratio=margin_right_ratio,
+                tracking=resolved_tracking,
             )
             lines_by_page[page_idx] = page_lines
             all_lines.extend(page_lines)
@@ -803,7 +1197,7 @@ def pdf_to_epub(
         typical_right = 520.0
 
     # Reconstruct chapters, paragraphs, and illustration pages in reading order
-    spine_sections: list[_SpineSection] = []
+    pending_spine: list[_SpineSection | _PendingChapter] = []
     image_assets: list[_ImageAsset] = []
     has_cover = False
     cover_dimensions: tuple[int, int] | None = None
@@ -831,7 +1225,7 @@ def pdf_to_epub(
                 is_cover=True,
             )
         )
-        spine_sections.append(
+        pending_spine.append(
             _SpineSection(
                 item_id="cover",
                 filename="cover.xhtml",
@@ -950,27 +1344,118 @@ def pdf_to_epub(
     last_chapter_title: str | None = None
     continuing_after_illustration = False
     current_para = ""
+    current_para_tracked = False
     prev_line: _TextLine | None = None
+    pending_toc_entries: list[InlineTocEntry] = []
+    pending_toc_lines: list[_TextLine] = []
+
+    def _ensure_current_chapter() -> _ChapterDraft:
+        nonlocal current_chapter, continuing_after_illustration
+        if current_chapter is None:
+            if continuing_after_illustration and last_chapter_title is not None:
+                current_chapter = _ChapterDraft(title=last_chapter_title, in_toc=False)
+            else:
+                current_chapter = _ChapterDraft(title=resolved_title, in_toc=True)
+            continuing_after_illustration = False
+        return current_chapter
 
     def _flush_paragraph() -> None:
-        nonlocal current_para, current_chapter, total_paragraphs, continuing_after_illustration
-        if current_para.strip():
-            if current_chapter is None:
-                if continuing_after_illustration and last_chapter_title is not None:
-                    current_chapter = _ChapterDraft(title=last_chapter_title, in_toc=False)
-                else:
-                    current_chapter = _ChapterDraft(title=resolved_title, in_toc=True)
-                continuing_after_illustration = False
-            current_chapter.paragraphs.append(current_para.strip())
+        nonlocal current_para, current_para_tracked, total_paragraphs
+        cleaned = current_para.strip()
+        if cleaned:
+            chapter = _ensure_current_chapter()
+            if current_para_tracked:
+                chapter.blocks.append(_TrackedParagraph(text=cleaned))
+            else:
+                chapter.blocks.append(cleaned)
             total_paragraphs += 1
         current_para = ""
+        current_para_tracked = False
+
+    def _append_body_line(line: _TextLine) -> None:
+        nonlocal current_para, current_para_tracked, prev_line
+        _ensure_current_chapter()
+
+        start_new_para = False
+        if not current_para:
+            start_new_para = False
+        elif prev_line is not None and prev_line.page_idx == line.page_idx:
+            y_gap = line.y0 - prev_line.y1
+            indented = (line.x0 - typical_left) >= 10.0
+            short_prev_line = (
+                prev_line.text.endswith(_SENTENCE_END_CHARS) and prev_line.x1 < typical_right * 0.85
+            )
+            font_ratio = max(line.font_size, prev_line.font_size) / max(
+                1.0, min(line.font_size, prev_line.font_size)
+            )
+            font_change = font_ratio >= 1.35
+            tracking_change = line.is_tracked != prev_line.is_tracked
+            if (
+                y_gap > median_line_height * paragraph_gap_ratio
+                or indented
+                or short_prev_line
+                or font_change
+                or tracking_change
+            ):
+                start_new_para = True
+        elif prev_line is not None and prev_line.page_idx != line.page_idx:
+            indented = (line.x0 - typical_left) >= 10.0
+            ends_sentence = prev_line.text.endswith(_SENTENCE_END_CHARS)
+            if indented or ends_sentence or line.is_tracked != prev_line.is_tracked:
+                start_new_para = True
+
+        if start_new_para:
+            _flush_paragraph()
+
+        if not current_para:
+            current_para_tracked = line.is_tracked
+        else:
+            current_para_tracked = current_para_tracked and line.is_tracked
+
+        current_para = _join_wrapped_text(current_para, line.text)
+        prev_line = line
+
+    def _flush_pending_toc() -> None:
+        nonlocal current_para, total_paragraphs, prev_line
+        if not pending_toc_entries:
+            return
+        entries = list(pending_toc_entries)
+        raw_lines = list(pending_toc_lines)
+        pending_toc_entries.clear()
+        pending_toc_lines.clear()
+
+        if len(entries) >= 2:
+            toc_heading: str | None = None
+            if current_para.strip() and is_inline_toc_heading(current_para):
+                toc_heading = current_para.strip().rstrip(":").strip()
+                current_para = ""
+            else:
+                _flush_paragraph()
+                if (
+                    current_chapter is not None
+                    and current_chapter.blocks
+                    and isinstance(current_chapter.blocks[-1], str)
+                    and is_inline_toc_heading(current_chapter.blocks[-1])
+                ):
+                    popped = current_chapter.blocks.pop()
+                    assert isinstance(popped, str)
+                    toc_heading = popped.rstrip(":").strip()
+                    total_paragraphs = max(0, total_paragraphs - 1)
+            chapter = _ensure_current_chapter()
+            chapter.blocks.append(_InlineTocBlock(heading=toc_heading, entries=entries))
+            prev_line = None
+        else:
+            # Isolated single line: replay through normal paragraph flow (never misclassify).
+            for raw_line in raw_lines:
+                _append_body_line(raw_line)
 
     def _flush_chapter() -> None:
         nonlocal current_chapter, chapter_counter, toc_chapter_counter, last_chapter_title
+        _flush_pending_toc()
         _flush_paragraph()
         if current_chapter is None:
             return
-        if not current_chapter.paragraphs and not current_chapter.title:
+        if not current_chapter.blocks and not current_chapter.title:
             current_chapter = None
             return
         chapter_counter += 1
@@ -979,28 +1464,20 @@ def pdf_to_epub(
             last_chapter_title = current_chapter.title
         item_id = f"ch_{chapter_counter:03d}"
         filename = f"chapter_{chapter_counter:03d}.xhtml"
-        xhtml_bytes = _render_chapter_xhtml(
-            current_chapter.title,
-            current_chapter.paragraphs,
-            anchor_id=item_id,
-            show_heading=current_chapter.in_toc,
-            language=language,
-        )
-        spine_sections.append(
-            _SpineSection(
+        pending_spine.append(
+            _PendingChapter(
                 item_id=item_id,
                 filename=filename,
-                title=current_chapter.title,
-                xhtml_bytes=xhtml_bytes,
-                in_toc=current_chapter.in_toc,
+                draft=current_chapter,
             )
         )
         current_chapter = None
 
     def _emit_illustrations(placements: list[_ImagePlacement]) -> None:
         nonlocal illus_counter, continuing_after_illustration
+        _flush_pending_toc()
         _flush_paragraph()
-        if current_chapter is not None and current_chapter.paragraphs:
+        if current_chapter is not None and current_chapter.blocks:
             _flush_chapter()
             continuing_after_illustration = True
         for plc in placements:
@@ -1009,6 +1486,7 @@ def pdf_to_epub(
                 plc.raw_bytes,
                 jpeg_quality=jpeg_quality,
                 fit_portrait=fit_illustrations,
+                rotate_landscape=resolved_rotate_landscape,
                 target_size=illus_target_size,
             )
             img_id = f"img_{illus_counter:03d}"
@@ -1023,7 +1501,7 @@ def pdf_to_epub(
             )
             sec_id = f"illus_{illus_counter:03d}"
             sec_title = f"Illustration {illus_counter}"
-            spine_sections.append(
+            pending_spine.append(
                 _SpineSection(
                     item_id=sec_id,
                     filename=f"illustration_{illus_counter:03d}.xhtml",
@@ -1047,6 +1525,15 @@ def pdf_to_epub(
             continue
 
         for line in page_lines:
+            if detect_printed_toc:
+                toc_entry = parse_toc_entry_line(line.text)
+                if toc_entry is not None:
+                    pending_toc_entries.append(toc_entry)
+                    pending_toc_lines.append(line)
+                    continue
+                if pending_toc_entries:
+                    _flush_pending_toc()
+
             if _is_chapter_heading(
                 line,
                 median_body_size=median_body_size,
@@ -1056,7 +1543,7 @@ def pdf_to_epub(
                 if (
                     current_chapter is not None
                     and current_chapter.in_toc
-                    and not current_chapter.paragraphs
+                    and not current_chapter.blocks
                     and not current_para
                     and prev_line is not None
                     and prev_line.page_idx == line.page_idx
@@ -1064,42 +1551,19 @@ def pdf_to_epub(
                     current_chapter.title = f"{current_chapter.title} — {line.text}"
                 else:
                     _flush_chapter()
-                    current_chapter = _ChapterDraft(title=line.text, in_toc=True)
+                    current_chapter = _ChapterDraft(
+                        title=line.text,
+                        in_toc=True,
+                        from_heading=True,
+                        heading_is_bold=line.is_bold,
+                        heading_is_italic=line.is_italic,
+                        heading_is_tracked=line.is_tracked,
+                    )
                     continuing_after_illustration = False
                 prev_line = line
                 continue
 
-            if current_chapter is None:
-                if continuing_after_illustration and last_chapter_title is not None:
-                    current_chapter = _ChapterDraft(title=last_chapter_title, in_toc=False)
-                else:
-                    current_chapter = _ChapterDraft(title=resolved_title, in_toc=True)
-                continuing_after_illustration = False
-
-            # Decide whether this line starts a new paragraph
-            start_new_para = False
-            if not current_para:
-                start_new_para = False
-            elif prev_line is not None and prev_line.page_idx == line.page_idx:
-                y_gap = line.y0 - prev_line.y1
-                indented = (line.x0 - typical_left) >= 10.0
-                short_prev_line = (
-                    prev_line.text.endswith(_SENTENCE_END_CHARS)
-                    and prev_line.x1 < typical_right * 0.85
-                )
-                if y_gap > median_line_height * paragraph_gap_ratio or indented or short_prev_line:
-                    start_new_para = True
-            elif prev_line is not None and prev_line.page_idx != line.page_idx:
-                indented = (line.x0 - typical_left) >= 10.0
-                ends_sentence = prev_line.text.endswith(_SENTENCE_END_CHARS)
-                if indented or ends_sentence:
-                    start_new_para = True
-
-            if start_new_para:
-                _flush_paragraph()
-
-            current_para = _join_wrapped_text(current_para, line.text)
-            prev_line = line
+            _append_body_line(line)
 
         # Emit any large illustrations that shared a page with text after the page's text
         if page_illus:
@@ -1107,6 +1571,224 @@ def pdf_to_epub(
             prev_line = None
 
     _flush_chapter()
+
+    # Optional front-matter title page extraction & standalone/inline TOC assembly
+    has_title_page = False
+    title_page_section: _SpineSection | None = None
+    toc_page_section: _SpineSection | None = None
+    toc_page_source = "none"
+    toc_page_title: str | None = None
+    toc_title_fallback_used = False
+    inline_toc_blocks_rebuilt = 0
+    inline_toc_entries_linked = 0
+
+    first_pending_chapter: _PendingChapter | None = next(
+        (item for item in pending_spine if isinstance(item, _PendingChapter)),
+        None,
+    )
+    title_display = resolved_title
+    title_is_bold: bool | None = None
+    title_is_italic = False
+    title_is_tracked = False
+
+    if (
+        title_page
+        and first_pending_chapter is not None
+        and first_pending_chapter.draft.in_toc
+        and first_pending_chapter.draft.from_heading
+        and not _NUMBERED_CHAPTER_RE.match(first_pending_chapter.draft.title.strip())
+        and not _STANDALONE_SECTION_RE.match(first_pending_chapter.draft.title.strip())
+    ):
+        has_embedded_toc = any(
+            isinstance(blk, _InlineTocBlock) for blk in first_pending_chapter.draft.blocks
+        )
+        matches_book_title = (
+            re.sub(r"\W+", " ", first_pending_chapter.draft.title.casefold()).strip()
+            == re.sub(r"\W+", " ", resolved_title.casefold()).strip()
+        )
+        if has_embedded_toc or matches_book_title:
+            if not (title and title.strip()):
+                title_display = first_pending_chapter.draft.title
+            title_is_bold = first_pending_chapter.draft.heading_is_bold
+            title_is_italic = first_pending_chapter.draft.heading_is_italic
+            title_is_tracked = first_pending_chapter.draft.heading_is_tracked
+            # Avoid duplicating the book title above remaining front-matter/credits text.
+            first_pending_chapter.draft.in_toc = False
+            first_pending_chapter.draft.show_heading = False
+
+    # Prevent implicit fallback preambles (text before the first real chapter heading) from
+    # stamping a duplicate <h1>{Book Title}</h1> or polluting contents.xhtml when title_page=True.
+    if title_page:
+        has_real_chapters = any(
+            isinstance(item, _PendingChapter) and item.draft.from_heading and item.draft.in_toc
+            for item in pending_spine
+        )
+        for item in pending_spine:
+            if (
+                isinstance(item, _PendingChapter)
+                and not item.draft.from_heading
+                and item.draft.in_toc
+            ):
+                item.draft.show_heading = False
+                if has_real_chapters:
+                    item.draft.in_toc = False
+
+    extracted_toc_block: _InlineTocBlock | None = None
+    if resolved_toc_page is TocPageMode.STANDALONE:
+        for item in list(pending_spine):
+            if not isinstance(item, _PendingChapter):
+                continue
+            for blk_idx, blk in enumerate(item.draft.blocks):
+                if isinstance(blk, _InlineTocBlock):
+                    extracted_toc_block = blk
+                    del item.draft.blocks[blk_idx]
+                    if not item.draft.blocks and not item.draft.in_toc:
+                        pending_spine.remove(item)
+                    break
+            if extracted_toc_block is not None:
+                break
+
+    # Finalize target list from all real TOC-eligible chapters
+    chapter_targets = [
+        ChapterTarget(title=entry.draft.title, href=entry.filename)
+        for entry in pending_spine
+        if isinstance(entry, _PendingChapter) and entry.draft.in_toc
+    ]
+
+    if title_page and pending_spine:
+        title_page_section = _SpineSection(
+            item_id="titlepage",
+            filename="titlepage.xhtml",
+            title=title_display,
+            xhtml_bytes=render_title_page_xhtml(
+                title_display,
+                author=resolved_author,
+                series=series,
+                series_index=series_index,
+                language=language,
+                css_href="styles.css",
+                is_bold=title_is_bold,
+                is_italic=title_is_italic,
+                is_tracked=title_is_tracked,
+                epub3=True,
+            ),
+            in_toc=False,
+        )
+        has_title_page = True
+
+    if resolved_toc_page is TocPageMode.STANDALONE:
+        if extracted_toc_block is not None:
+            linked_entries, linked_cnt = link_toc_entries(
+                extracted_toc_block.entries, chapter_targets
+            )
+            final_toc_title, toc_title_fallback_used = resolve_toc_title(
+                toc_title, extracted_toc_block.heading, language
+            )
+            toc_page_title = final_toc_title
+            toc_page_source = "printed"
+            inline_toc_blocks_rebuilt = 1
+            inline_toc_entries_linked = linked_cnt
+            toc_page_section = _SpineSection(
+                item_id="contents",
+                filename="contents.xhtml",
+                title=final_toc_title,
+                xhtml_bytes=render_standalone_toc_xhtml(
+                    final_toc_title,
+                    linked_entries,
+                    language=language,
+                    css_href="styles.css",
+                    epub3=True,
+                ),
+                in_toc=False,
+            )
+        elif chapter_targets:
+            generated_entries = [
+                InlineTocEntry(label=target.title, href=target.href) for target in chapter_targets
+            ]
+            final_toc_title, toc_title_fallback_used = resolve_toc_title(toc_title, None, language)
+            toc_page_title = final_toc_title
+            toc_page_source = "generated"
+            inline_toc_blocks_rebuilt = 1
+            inline_toc_entries_linked = len(generated_entries)
+            toc_page_section = _SpineSection(
+                item_id="contents",
+                filename="contents.xhtml",
+                title=final_toc_title,
+                xhtml_bytes=render_standalone_toc_xhtml(
+                    final_toc_title,
+                    generated_entries,
+                    language=language,
+                    css_href="styles.css",
+                    epub3=True,
+                ),
+                in_toc=False,
+            )
+
+    spine_sections: list[_SpineSection] = []
+    inserted_frontmatter = False
+
+    def _emit_frontmatter_pages() -> None:
+        nonlocal inserted_frontmatter
+        if inserted_frontmatter:
+            return
+        if title_page_section is not None:
+            spine_sections.append(title_page_section)
+        if toc_page_section is not None:
+            spine_sections.append(toc_page_section)
+        inserted_frontmatter = True
+
+    for entry in pending_spine:
+        if isinstance(entry, _SpineSection):
+            spine_sections.append(entry)
+            if entry.item_id == "cover":
+                _emit_frontmatter_pages()
+            continue
+
+        _emit_frontmatter_pages()
+        eligible_targets = [t for t in chapter_targets if t.href != entry.filename]
+        resolved_blocks: list[str | _TrackedParagraph | _InlineTocBlock] = []
+        for blk in entry.draft.blocks:
+            if isinstance(blk, _InlineTocBlock):
+                linked_entries, linked_cnt = link_toc_entries(blk.entries, eligible_targets)
+                inline_heading = blk.heading
+                if toc_title and toc_title.strip():
+                    inline_heading = toc_title.strip()
+                elif not inline_heading:
+                    inline_heading, toc_title_fallback_used = resolve_toc_title(
+                        None, None, language
+                    )
+                if toc_page_section is None:
+                    toc_page_title = inline_heading
+                    toc_page_source = "inline"
+                inline_toc_blocks_rebuilt += 1
+                inline_toc_entries_linked += linked_cnt
+                resolved_blocks.append(
+                    _InlineTocBlock(heading=inline_heading, entries=linked_entries)
+                )
+            else:
+                resolved_blocks.append(blk)
+
+        render_show_heading = (
+            entry.draft.show_heading if entry.draft.show_heading is not None else entry.draft.in_toc
+        )
+        xhtml_bytes = _render_chapter_xhtml(
+            entry.draft.title,
+            resolved_blocks,
+            anchor_id=entry.item_id,
+            show_heading=render_show_heading,
+            language=language,
+        )
+        spine_sections.append(
+            _SpineSection(
+                item_id=entry.item_id,
+                filename=entry.filename,
+                title=entry.draft.title,
+                xhtml_bytes=xhtml_bytes,
+                in_toc=entry.draft.in_toc,
+            )
+        )
+
+    _emit_frontmatter_pages()
 
     if not spine_sections:
         # Ensure even an empty/image-less PDF yields a structurally valid minimal EPUB
@@ -1130,6 +1812,16 @@ def pdf_to_epub(
         else f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'pingu-epubforge:{resolved_title}')}"
     )
 
+    landmarks: list[tuple[str, str, str]] = []
+    if has_cover:
+        landmarks.append(("cover", "cover.xhtml", "Cover"))
+    if title_page_section is not None:
+        landmarks.append(("titlepage", title_page_section.filename, title_page_section.title))
+    if toc_page_section is not None:
+        landmarks.append(("toc", toc_page_section.filename, toc_page_section.title))
+
+    nav_toc_heading = toc_page_title or resolve_toc_title(toc_title, None, language)[0]
+
     files: dict[str, bytes] = {
         "mimetype": EPUB_MIMETYPE_BYTES,
         "META-INF/container.xml": _render_container_xml(),
@@ -1148,7 +1840,13 @@ def pdf_to_epub(
             series_index=series_index,
         ),
         "OEBPS/toc.ncx": _render_ncx(resolved_title, book_id, spine_sections),
-        "OEBPS/nav.xhtml": _render_nav(resolved_title, spine_sections, language=language),
+        "OEBPS/nav.xhtml": _render_nav(
+            resolved_title,
+            spine_sections,
+            language=language,
+            toc_heading=nav_toc_heading,
+            landmarks=landmarks,
+        ),
         "OEBPS/styles.css": _DEFAULT_CSS.encode("utf-8"),
     }
     for sec in spine_sections:
@@ -1165,6 +1863,10 @@ def pdf_to_epub(
     output_bytes = archive.write(dest, strip_os_junk=True)
     audit_after = audit_epub(dest)
 
+    final_chapter_count = sum(1 for s in spine_sections if s.in_toc) or (
+        toc_chapter_counter or chapter_counter
+    )
+
     return PdfConvertReport(
         input_path=str(src),
         output_path=str(dest),
@@ -1172,7 +1874,7 @@ def pdf_to_epub(
         author=resolved_author,
         language=language,
         page_count=page_count,
-        chapter_count=toc_chapter_counter or chapter_counter,
+        chapter_count=final_chapter_count,
         paragraph_count=total_paragraphs,
         illustrations_kept=illus_counter,
         images_discarded_repeated=discarded_repeated,
@@ -1181,4 +1883,10 @@ def pdf_to_epub(
         audit_after=audit_after,
         has_cover=has_cover,
         cover_dimensions=cover_dimensions,
+        has_title_page=has_title_page,
+        toc_page_source=toc_page_source,
+        toc_page_title=toc_page_title,
+        toc_title_fallback_used=toc_title_fallback_used,
+        inline_toc_blocks_rebuilt=inline_toc_blocks_rebuilt,
+        inline_toc_entries_linked=inline_toc_entries_linked,
     )

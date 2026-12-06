@@ -19,10 +19,14 @@ from pingu_epubforge.core.models import (
     CompressionReport,
     EpubMetadata,
     FixReport,
+    ForgePreset,
     ForgeReport,
+    LandscapeRotateMode,
     MetadataReport,
     PdfConvertReport,
     Severity,
+    TocPageMode,
+    TrackingMode,
 )
 from pingu_epubforge.tools.auditor import audit_epub
 from pingu_epubforge.tools.cleaner import clean_epub
@@ -134,6 +138,11 @@ def _render_fix_report(report: FixReport) -> None:
         for action in report.actions:
             table.add_row(action.kind, action.description)
         console.print(table)
+    if report.toc_title_fallback_used and report.toc_page_title:
+        console.print(
+            f"[dim]Tip: No printed TOC heading found; used '{report.toc_page_title}'. "
+            'Override anytime with --toc-title "Índice" (or any custom title).[/dim]'
+        )
 
 
 def _render_compression_report(report: CompressionReport) -> None:
@@ -236,9 +245,11 @@ def _render_forge_report(report: ForgeReport) -> None:
         if report.audit_after.is_valid
         else "[bold red]ERRORS REMAIN[/bold red]"
     )
+    preset_line = f"[bold]Preset:[/bold] {report.preset}\n" if report.preset != "none" else ""
     lines = (
         f"[bold]Input:[/bold] {report.input_path}\n"
         f"[bold]Output:[/bold] {report.output_path}\n"
+        f"{preset_line}"
         f"[bold]Stages:[/bold] {stages_text}\n"
         f"[bold]Size:[/bold] {_format_bytes(report.original_epub_bytes)} -> "
         f"{_format_bytes(report.final_epub_bytes)} "
@@ -247,6 +258,15 @@ def _render_forge_report(report: ForgeReport) -> None:
         f"(Errors: {len(report.audit_after.errors)}, Warnings: {len(report.audit_after.warnings)})"
     )
     console.print(Panel(lines, title="EPUB Forge Summary", expand=False))
+    if (
+        report.fix_report is not None
+        and report.fix_report.toc_title_fallback_used
+        and report.fix_report.toc_page_title
+    ):
+        console.print(
+            f"[dim]Tip: No printed TOC heading found; used '{report.fix_report.toc_page_title}'. "
+            'Override anytime with --toc-title "Índice" (or any custom title).[/dim]'
+        )
 
 
 def _render_pdf_convert_report(report: PdfConvertReport) -> None:
@@ -261,6 +281,17 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
         if report.has_cover and report.cover_dimensions
         else ("yes" if report.has_cover else "no")
     )
+    frontmatter_parts: list[str] = []
+    if report.has_title_page:
+        frontmatter_parts.append("titlepage.xhtml")
+    if report.toc_page_source != "none":
+        toc_label = report.toc_page_title or "TOC"
+        frontmatter_parts.append(
+            f"{toc_label} ({report.toc_page_source}, {report.inline_toc_entries_linked} links)"
+        )
+    frontmatter_line = (
+        f"\n[bold]Front matter:[/bold] {', '.join(frontmatter_parts)}" if frontmatter_parts else ""
+    )
     lines = (
         f"[bold]Input PDF:[/bold] {report.input_path} ({report.page_count} pages)\n"
         f"[bold]Output EPUB:[/bold] {report.output_path} ({_format_bytes(report.output_bytes)})\n"
@@ -270,10 +301,16 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
         f"{report.paragraph_count} paragraphs\n"
         f"[bold]Images:[/bold] {report.illustrations_kept} illustrations kept, "
         f"{report.images_discarded_repeated} repeated discarded, "
-        f"{report.images_discarded_small} tiny discarded\n"
+        f"{report.images_discarded_small} tiny discarded"
+        f"{frontmatter_line}\n"
         f"[bold]Post-audit:[/bold] {status}"
     )
     console.print(Panel(lines, title="PDF to EPUB Summary", expand=False))
+    if report.toc_title_fallback_used and report.toc_page_title:
+        console.print(
+            f"[dim]Tip: No printed TOC heading found; used '{report.toc_page_title}'. "
+            'Override anytime with --toc-title "Índice" (or any custom title).[/dim]'
+        )
 
 
 def _render_metadata_table(meta: EpubMetadata, *, title: str = "EPUB Metadata") -> None:
@@ -425,9 +462,24 @@ def fix_cmd(
         bool,
         typer.Option(
             "--fit-illustrations/--no-fit-illustrations",
-            help="Center standalone illustrations and gently fit near-standard portrait art.",
+            help=(
+                "Crop portrait illustrations to the 3:4 e-reader screen ratio (1500x2000, "
+                "separate from --cover-size); default preserves original aspect ratio uncropped."
+            ),
         ),
-    ] = True,
+    ] = False,
+    rotate_landscape: Annotated[
+        LandscapeRotateMode,
+        typer.Option(
+            "--rotate-landscape",
+            case_sensitive=False,
+            help=(
+                "Optionally rotate horizontal/landscape interior illustrations 90 deg for "
+                "full-screen Kindle/Kobo viewing: 'none' (default), 'ccw' (counter-clockwise, "
+                "top on left), or 'cw' (clockwise, top on right). Never rotates the cover."
+            ),
+        ),
+    ] = LandscapeRotateMode.NONE,
     normalize_layout: Annotated[
         bool,
         typer.Option(
@@ -436,6 +488,32 @@ def fix_cmd(
                 "Fix Word/Calibre CSS-table dialogue indents, excessive left block margins, "
                 "and double line-height."
             ),
+        ),
+    ] = False,
+    toc_page: Annotated[
+        TocPageMode,
+        typer.Option(
+            "--toc-page",
+            case_sensitive=False,
+            help=(
+                "HTML TOC page handling: 'none' leaves chapters untouched (default), "
+                "'standalone' extracts broken printed TOC or generates contents.xhtml, "
+                "'inline' rebuilds broken printed TOC paragraphs in place."
+            ),
+        ),
+    ] = TocPageMode.NONE,
+    toc_title: Annotated[
+        str | None,
+        typer.Option(
+            "--toc-title",
+            help="Custom heading for the HTML TOC page (defaults to original heading or language).",
+        ),
+    ] = None,
+    title_page: Annotated[
+        bool,
+        typer.Option(
+            "--title-page/--no-title-page",
+            help="Add a centered standalone titlepage.xhtml after the cover if none exists.",
         ),
     ] = False,
     as_json: Annotated[
@@ -457,7 +535,11 @@ def fix_cmd(
             cover_size=cover_size,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
             normalize_layout=normalize_layout,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
@@ -679,13 +761,29 @@ def forge_cmd(
             help="Atomically overwrite the input EPUB file instead of writing a new file.",
         ),
     ] = False,
-    clean_repeated: Annotated[
-        bool,
+    preset: Annotated[
+        ForgePreset,
         typer.Option(
-            "--clean-repeated",
+            "--preset",
+            case_sensitive=False,
+            help=(
+                "Named standardization preset (explicit flags always override): "
+                "'none' (default: only --fix-kindle on), "
+                "'standard' (full universal EPUB standardization: clean watermarks, fix, "
+                "normalize CSS, title/TOC pages, 1600x2400 cover, compress <=45 MB; no rotation), "
+                "'kindle' (same full standardization with 1600x2560 Kindle cover; no rotation), "
+                "'pingu' (author's opinionated Kindle preset: everything in 'kindle' PLUS 90 deg "
+                "CCW rotation of horizontal interior spreads for full-screen e-reader viewing)."
+            ),
+        ),
+    ] = ForgePreset.NONE,
+    clean_repeated: Annotated[
+        bool | None,
+        typer.Option(
+            "--clean-repeated/--no-clean-repeated",
             help="Remove repeated margin/watermark images while preserving anchors.",
         ),
-    ] = False,
+    ] = None,
     min_repeats: Annotated[
         int,
         typer.Option("--min-repeats", min=2, help="Threshold for --clean-repeated."),
@@ -695,23 +793,26 @@ def forge_cmd(
         typer.Option("--max-area-ratio", help="Illustration safeguard for --clean-repeated."),
     ] = 0.5,
     clean_toc: Annotated[
-        bool,
-        typer.Option("--clean-toc", help="Strip trailing dot leaders and page numbers in TOC."),
-    ] = False,
+        bool | None,
+        typer.Option(
+            "--clean-toc/--no-clean-toc",
+            help="Strip trailing dot leaders and page numbers in TOC.",
+        ),
+    ] = None,
     fix_kindle: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--fix-kindle/--no-fix-kindle",
             help="Run Kindle structural repairs (ASCII filenames, NCX/links, UTF-8).",
         ),
-    ] = True,
+    ] = None,
     compress: Annotated[
-        bool,
+        bool | None,
         typer.Option(
-            "--compress",
+            "--compress/--no-compress",
             help="Run PNG->JPEG image optimization (auto-enabled when --max-mb is set).",
         ),
-    ] = False,
+    ] = None,
     max_mb: Annotated[
         float | None,
         typer.Option("--max-mb", help="Target maximum EPUB size in megabytes (e.g. 45)."),
@@ -737,12 +838,15 @@ def forge_cmd(
         typer.Option("--flatten-alpha", help="Convert transparent PNGs to JPEG over white."),
     ] = False,
     cover_size: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--cover-size",
-            help="Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep').",
+            help=(
+                "Cover size/ratio ('1600x2560', 'kindle', 'apple', 'WxH', or 'keep'; "
+                "defaults to preset value or 1600x2560)."
+            ),
         ),
-    ] = DEFAULT_COVER_SIZE,
+    ] = None,
     cover_image: Annotated[
         Path | None,
         typer.Option(
@@ -751,22 +855,62 @@ def forge_cmd(
         ),
     ] = None,
     fit_illustrations: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--fit-illustrations/--no-fit-illustrations",
-            help="Center standalone illustrations and gently fit near-standard portrait art.",
+            help=(
+                "Crop portrait illustrations to the 3:4 e-reader screen ratio (1500x2000, "
+                "separate from --cover-size); default preserves original aspect ratio uncropped."
+            ),
         ),
-    ] = True,
-    normalize_layout: Annotated[
-        bool,
+    ] = None,
+    rotate_landscape: Annotated[
+        LandscapeRotateMode | None,
         typer.Option(
-            "--normalize-layout",
+            "--rotate-landscape",
+            case_sensitive=False,
+            help=(
+                "Optionally rotate horizontal/landscape interior illustrations 90 deg for "
+                "full-screen Kindle/Kobo viewing: 'none', 'ccw' (top on left), or 'cw' "
+                "(top on right). Defaults to preset value ('ccw' in 'pingu', 'none' otherwise)."
+            ),
+        ),
+    ] = None,
+    normalize_layout: Annotated[
+        bool | None,
+        typer.Option(
+            "--normalize-layout/--no-normalize-layout",
             help=(
                 "Fix Word/Calibre CSS-table dialogue indents, excessive left block margins, "
                 "and double line-height."
             ),
         ),
-    ] = False,
+    ] = None,
+    toc_page: Annotated[
+        TocPageMode | None,
+        typer.Option(
+            "--toc-page",
+            case_sensitive=False,
+            help=(
+                "HTML TOC page handling during fix stage: 'none', 'standalone' "
+                "(extract/generate contents.xhtml), or 'inline'. Defaults to preset value."
+            ),
+        ),
+    ] = None,
+    toc_title: Annotated[
+        str | None,
+        typer.Option(
+            "--toc-title",
+            help="Custom heading for the HTML TOC page (defaults to original heading or language).",
+        ),
+    ] = None,
+    title_page: Annotated[
+        bool | None,
+        typer.Option(
+            "--title-page/--no-title-page",
+            help="Add a centered standalone titlepage.xhtml after the cover if none exists.",
+        ),
+    ] = None,
     title: Annotated[str | None, typer.Option("--title", help="Override book title.")] = None,
     author: Annotated[str | None, typer.Option("--author", help="Override book author.")] = None,
     language: Annotated[
@@ -806,6 +950,7 @@ def forge_cmd(
         report = forge_epub(
             epub,
             output_path=output,
+            preset=preset,
             in_place=in_place,
             clean_repeated=clean_repeated,
             min_repeats=min_repeats,
@@ -822,7 +967,11 @@ def forge_cmd(
             cover_size=cover_size,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
             normalize_layout=normalize_layout,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
             title=title,
             author=author,
             language=language,
@@ -968,10 +1117,66 @@ def pdf2epub_cmd(
         bool,
         typer.Option(
             "--fit-illustrations/--no-fit-illustrations",
-            help="Gently fit near-standard portrait illustrations to full-page ratio; "
-            "horizontal artwork is always preserved uncropped and centered.",
+            help=(
+                "Crop portrait illustrations to the 3:4 e-reader screen ratio (1500x2000, "
+                "separate from --cover-size); default preserves original aspect ratio uncropped."
+            ),
+        ),
+    ] = False,
+    rotate_landscape: Annotated[
+        LandscapeRotateMode,
+        typer.Option(
+            "--rotate-landscape",
+            case_sensitive=False,
+            help=(
+                "Optionally rotate horizontal/landscape interior illustrations 90 deg for "
+                "full-screen Kindle/Kobo viewing: 'none' (default), 'ccw' (top on left), "
+                "or 'cw' (top on right). Never rotates the cover."
+            ),
+        ),
+    ] = LandscapeRotateMode.NONE,
+    toc_page: Annotated[
+        TocPageMode,
+        typer.Option(
+            "--toc-page",
+            case_sensitive=False,
+            help=(
+                "HTML TOC page mode: 'standalone' builds a dedicated contents.xhtml page "
+                "(extracting printed TOC or generating from chapters, default), "
+                "'inline' rebuilds printed TOC in place, 'none' disables HTML TOC pages."
+            ),
+        ),
+    ] = TocPageMode.STANDALONE,
+    toc_title: Annotated[
+        str | None,
+        typer.Option(
+            "--toc-title",
+            help=(
+                "Custom heading for the HTML TOC page "
+                "(defaults to original PDF heading or language standard, e.g. Contenido/Contents)."
+            ),
+        ),
+    ] = None,
+    title_page: Annotated[
+        bool,
+        typer.Option(
+            "--title-page/--no-title-page",
+            help="Create a centered standalone titlepage.xhtml after the cover (default enabled).",
         ),
     ] = True,
+    tracking: Annotated[
+        TrackingMode,
+        typer.Option(
+            "--tracking",
+            case_sensitive=False,
+            help=(
+                "How to render wide letter-spaced (tracked) text once visual lines are merged: "
+                "'css' normalizes words and preserves spacing via CSS letter-spacing (default), "
+                "'plain' normalizes words without extra CSS, "
+                "'keep' leaves literal spaces intact."
+            ),
+        ),
+    ] = TrackingMode.CSS,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the conversion report as JSON."),
@@ -1008,6 +1213,11 @@ def pdf2epub_cmd(
             cover_image_index=cover_image_index,
             cover_image=cover_image,
             fit_illustrations=fit_illustrations,
+            rotate_landscape=rotate_landscape,
+            toc_page=toc_page,
+            toc_title=toc_title,
+            title_page=title_page,
+            tracking=tracking,
         )
     except (FileNotFoundError, ImportError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
