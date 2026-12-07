@@ -12,6 +12,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -35,8 +36,15 @@ from pingu_epubforge.core.epub_io import EPUB_MIMETYPE_BYTES, EpubArchive
 from pingu_epubforge.core.models import (
     LandscapeRotateMode,
     PdfConvertReport,
+    TableMode,
     TocPageMode,
     TrackingMode,
+)
+from pingu_epubforge.core.text_cleanup import (
+    is_long_symbol_noise,
+    is_pdf_margin_page_number,
+    is_safe_running_header_text,
+    normalize_running_text,
 )
 from pingu_epubforge.core.toc_utils import (
     FRONTMATTER_CSS,
@@ -51,6 +59,7 @@ from pingu_epubforge.core.toc_utils import (
     render_title_page_xhtml,
     resolve_toc_title,
 )
+from pingu_epubforge.core.xml_utils import clean_toc_label
 from pingu_epubforge.tools.auditor import audit_epub
 
 _NUMBERED_CHAPTER_RE = re.compile(
@@ -133,6 +142,16 @@ h1 + p, h2 + p {
   max-height: 95vh;
   height: auto;
 }
+figure.inline-figure {
+  text-align: center;
+  margin: 0.9em 0;
+  page-break-inside: avoid;
+}
+figure.inline-figure img {
+  max-width: 100%;
+  max-height: 85vh;
+  height: auto;
+}
 p.tracked {
   letter-spacing: 0.22em;
   text-indent: 0;
@@ -164,6 +183,18 @@ class _TextLine:
     is_bold: bool
     is_italic: bool = False
     is_tracked: bool = False
+    y_ratio: float = 0.5
+    x_ratio: float = 0.5
+    is_vertical: bool = False
+
+
+@dataclass(frozen=True)
+class _OutlineChapter:
+    """Normalized chapter entry extracted from a PDF's native outline (``doc.get_toc()``)."""
+
+    level: int
+    title: str
+    page_idx: int
 
 
 @dataclass(frozen=True)
@@ -178,6 +209,7 @@ class _ImagePlacement:
     raw_bytes: bytes
     pixel_width: int = 0
     pixel_height: int = 0
+    is_table: bool = False
 
 
 def _cover_candidate_score(plc: _ImagePlacement) -> tuple[int, float, float]:
@@ -217,6 +249,14 @@ class _TrackedParagraph:
     text: str
 
 
+@dataclass(frozen=True)
+class _InlineImageBlock:
+    """Inline figure embedded inside chapter XHTML in vertical reading order."""
+
+    image_href: str
+    alt: str
+
+
 @dataclass
 class _InlineTocBlock:
     """Reconstructed printed Table of Contents block within a chapter."""
@@ -230,7 +270,9 @@ class _ChapterDraft:
     """Mutable draft accumulating reconstructed blocks for a single chapter."""
 
     title: str
-    blocks: list[str | _TrackedParagraph | _InlineTocBlock] = field(default_factory=list)
+    blocks: list[str | _TrackedParagraph | _InlineTocBlock | _InlineImageBlock] = field(
+        default_factory=list
+    )
     in_toc: bool = True
     from_heading: bool = False
     show_heading: bool | None = None
@@ -435,6 +477,8 @@ def _apply_tracking_mode(raw_text: str, tracking: TrackingMode) -> tuple[str, bo
 
 def _same_visual_line(a: _TextLine, b: _TextLine) -> bool:
     """Return ``True`` if two fragments share the same visual line without vertical stacking."""
+    if a.is_vertical or b.is_vertical:
+        return False
     h_a = max(1.0, a.y1 - a.y0)
     h_b = max(1.0, b.y1 - b.y0)
     min_h = min(h_a, h_b)
@@ -496,6 +540,9 @@ def _merge_visual_line_fragments(
                         is_bold=only.is_bold,
                         is_italic=only.is_italic,
                         is_tracked=use_css,
+                        y_ratio=only.y_ratio,
+                        x_ratio=only.x_ratio,
+                        is_vertical=only.is_vertical,
                     )
                 )
             continue
@@ -545,6 +592,9 @@ def _merge_visual_line_fragments(
                 is_bold=(bold_weight / total_weight) >= 0.6,
                 is_italic=(italic_weight / total_weight) >= 0.6,
                 is_tracked=use_css,
+                y_ratio=sum(item.y_ratio for item in cluster) / len(cluster),
+                x_ratio=sum(item.x_ratio for item in cluster) / len(cluster),
+                is_vertical=False,
             )
         )
 
@@ -631,8 +681,17 @@ def _extract_page_lines(
                 x0, y0, x1, y1 = (float(v) for v in line_bbox)
 
             cy = (y0 + y1) / 2.0
+            cx = (x0 + x1) / 2.0
             if cy < crop_top or cy > crop_bottom or x1 < crop_left or x0 > crop_right:
                 continue
+
+            line_dir = line.get("dir")
+            dir_vertical = bool(
+                line_dir
+                and len(line_dir) == 2
+                and abs(float(line_dir[1])) > abs(float(line_dir[0]))
+            )
+            geom_vertical = (y1 - y0) > max(1.0, x1 - x0) * 2.5 and len(full_text) >= 4
 
             raw_fragments.append(
                 _TextLine(
@@ -645,24 +704,109 @@ def _extract_page_lines(
                     font_size=weighted_size / total_chars,
                     is_bold=(bold_chars / total_chars) >= 0.6,
                     is_italic=(italic_chars / total_chars) >= 0.6,
+                    y_ratio=cy / max(1.0, page_h),
+                    x_ratio=cx / max(1.0, page_w),
+                    is_vertical=dir_vertical or geom_vertical,
                 )
             )
 
     return _merge_visual_line_fragments(raw_fragments, tracking=tracking)
 
 
-def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlacement]:
-    """Extract visible embedded image placements clipped to the PDF page cropbox."""
-    rect = page.rect
-    page_x0, page_y0 = float(rect.x0), float(rect.y0)
-    page_x1, page_y1 = float(rect.x1), float(rect.y1)
+def _apply_pdf_page_rotation(
+    raw_bytes: bytes,
+    rotation_cw: int,
+) -> tuple[bytes, int, int]:
+    """Physically rotate raw PDF image bytes by clockwise PDF ``page.rotation`` (90/180/270)."""
+    norm_rot = rotation_cw % 360
+    transpose_map = {
+        90: Image.Transpose.ROTATE_270,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_90,
+    }
+    op = transpose_map.get(norm_rot)
+    if op is None:
+        return raw_bytes, 0, 0
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            has_alpha = _has_real_transparency(img)
+            rotated = img.transpose(op)
+            buf = io.BytesIO()
+            if has_alpha:
+                rotated.save(buf, format="PNG", optimize=True)
+            else:
+                rgb = rotated.convert("RGB") if rotated.mode != "RGB" else rotated
+                rgb.save(buf, format="JPEG", quality=92, optimize=True, progressive=False)
+            return buf.getvalue(), rotated.size[0], rotated.size[1]
+    except (UnidentifiedImageError, OSError):
+        return raw_bytes, 0, 0
+
+
+def _extract_page_images(
+    doc: Any,
+    page: Any,
+    page_idx: int,
+    *,
+    has_text_lines: bool = True,
+) -> tuple[list[_ImagePlacement], int]:
+    """Extract visible embedded image placements clipped to the PDF page cropbox.
+
+    Respects PDF ``page.rotation`` (90/180/270) so extracted images always match their true
+    visual upright orientation, and composites MRC / 1-bit ImageMask scanned pages into a
+    single clean upright page image when no selectable text exists on the page.
+
+    Returns:
+        ``(placements, inline_image_count)`` where ``inline_image_count`` tracks
+        inline ``xref <= 0`` images often emitted by fixed-layout design software.
+    """
+    page_rot = int(getattr(page, "rotation", 0) or 0) % 360
+
+    # Composite MRC-compressed scanned pages (background raster + 1-bit ImageMask overlays)
+    # when the page has no selectable text, applying page.rotation natively via PyMuPDF.
+    if not has_text_lines:
+        raw_imgs_full = page.get_images(full=True) or []
+        if len(raw_imgs_full) >= 2:
+            has_mask_overlay = any(
+                int(item[4]) == 1 and not str(item[5] or "").strip() for item in raw_imgs_full
+            )
+            has_base_raster = any(int(item[4]) > 1 for item in raw_imgs_full)
+            if has_mask_overlay and has_base_raster:
+                pixmap = page.get_pixmap(dpi=150, alpha=False)
+                comp_png = bytes(pixmap.tobytes("png"))
+                comp_digest = hashlib.sha256(comp_png).hexdigest()
+                return (
+                    [
+                        _ImagePlacement(
+                            page_idx=page_idx,
+                            xref=-(page_idx + 1000),
+                            sha256=comp_digest,
+                            area_ratio=1.0,
+                            y0=float(page.rect.y0),
+                            raw_bytes=comp_png,
+                            pixel_width=int(getattr(pixmap, "width", 0) or 0),
+                            pixel_height=int(getattr(pixmap, "height", 0) or 0),
+                        )
+                    ],
+                    0,
+                )
+
+    # `get_image_info` reports bboxes in unrotated cropbox space when page.rotation != 0.
+    bounds_rect = page.cropbox if page_rot != 0 else page.rect
+    page_x0, page_y0 = float(bounds_rect.x0), float(bounds_rect.y0)
+    page_x1, page_y1 = float(bounds_rect.x1), float(bounds_rect.y1)
     page_area = max(1.0, (page_x1 - page_x0) * (page_y1 - page_y0))
+    rot_matrix = getattr(page, "rotation_matrix", None) if page_rot != 0 else None
     placements: list[_ImagePlacement] = []
     seen_xrefs_on_page: set[int] = set()
+    inline_image_count = 0
 
     for info in page.get_image_info(xrefs=True):
         xref = int(info.get("xref", 0))
-        if xref <= 0 or xref in seen_xrefs_on_page:
+        if xref <= 0:
+            inline_image_count += 1
+            continue
+        if xref in seen_xrefs_on_page:
             continue
         bbox = info.get("bbox")
         if not bbox or len(bbox) != 4:
@@ -680,9 +824,22 @@ def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlace
         if not extracted or not extracted.get("image"):
             continue
         raw_bytes = bytes(extracted["image"])
-        digest = hashlib.sha256(raw_bytes).hexdigest()
         pixel_w = int(extracted.get("width", 0) or 0)
         pixel_h = int(extracted.get("height", 0) or 0)
+
+        if page_rot != 0:
+            rot_bytes, rot_w, rot_h = _apply_pdf_page_rotation(raw_bytes, page_rot)
+            if rot_w > 0 and rot_h > 0:
+                raw_bytes, pixel_w, pixel_h = rot_bytes, rot_w, rot_h
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        eff_y0 = max(y0, page_y0)
+        if rot_matrix is not None:
+            try:
+                transformed = page.rect.__class__(x0, y0, x1, y1) * rot_matrix
+                eff_y0 = max(float(transformed.y0), float(page.rect.y0))
+            except Exception:
+                eff_y0 = max(y0, page_y0)
 
         seen_xrefs_on_page.add(xref)
         placements.append(
@@ -691,7 +848,7 @@ def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlace
                 xref=xref,
                 sha256=digest,
                 area_ratio=area_ratio,
-                y0=max(y0, page_y0),
+                y0=eff_y0,
                 raw_bytes=raw_bytes,
                 pixel_width=pixel_w,
                 pixel_height=pixel_h,
@@ -699,7 +856,437 @@ def _extract_page_images(doc: Any, page: Any, page_idx: int) -> list[_ImagePlace
         )
 
     placements.sort(key=lambda p: p.y0)
-    return placements
+    return placements, inline_image_count
+
+
+def _strip_pdf_running_headers_footers(
+    lines_by_page: dict[int, list[_TextLine]],
+    *,
+    page_count: int,
+    median_body_size: float,
+) -> tuple[dict[int, list[_TextLine]], int]:
+    """Remove repeated running headers, footers, margin barcodes, and standalone page numbers.
+
+    Scans lines inside the top/bottom 17% bands (beyond the hard margin crop), rotated
+    vertical margin stamps/watermarks, and long repeated non-alphabetic barcode noise
+    while protecting larger chapter headings, prose, and short scene ornaments.
+    """
+    if page_count < 2:
+        return lines_by_page, 0
+
+    top_band_max = 0.17
+    bottom_band_min = 0.83
+    min_header_pages = 3 if page_count >= 5 else (2 if page_count >= 3 else page_count + 1)
+
+    cluster_pages: dict[tuple[str, str], set[int]] = defaultdict(set)
+    cluster_ys: dict[tuple[str, str], list[float]] = defaultdict(list)
+    vertical_pages: dict[str, set[int]] = defaultdict(set)
+    symbol_noise_pages: dict[str, set[int]] = defaultdict(set)
+
+    for page_idx in range(page_count):
+        for ln in lines_by_page.get(page_idx, []):
+            if is_long_symbol_noise(ln.text):
+                symbol_noise_pages[normalize_running_text(ln.text, collapse_digits=True)].add(
+                    page_idx
+                )
+            if ln.is_vertical:
+                v_norm = normalize_running_text(ln.text, collapse_digits=True)
+                if v_norm:
+                    vertical_pages[v_norm].add(page_idx)
+                continue
+
+            band: str | None = None
+            if ln.y_ratio <= top_band_max:
+                band = "top"
+            elif ln.y_ratio >= bottom_band_min:
+                band = "bot"
+            if band is None:
+                continue
+            if ln.font_size > median_body_size * 1.20:
+                continue
+            if not is_safe_running_header_text(ln.text, for_epub_body=False):
+                continue
+            norm = normalize_running_text(ln.text, collapse_digits=True)
+            if not norm:
+                continue
+            key = (band, norm)
+            cluster_pages[key].add(page_idx)
+            cluster_ys[key].append(ln.y_ratio)
+
+    running_keys: set[tuple[str, str]] = set()
+    for key, pages in cluster_pages.items():
+        if len(pages) < min_header_pages:
+            continue
+        ys = cluster_ys[key]
+        if (max(ys) - min(ys)) <= 0.05:
+            running_keys.add(key)
+
+    repeated_vertical_keys = {
+        v_key for v_key, pages in vertical_pages.items() if len(pages) >= min_header_pages
+    }
+    repeated_symbol_keys = {
+        s_key for s_key, pages in symbol_noise_pages.items() if len(pages) >= min_header_pages
+    }
+
+    cleaned: dict[int, list[_TextLine]] = {}
+    removed = 0
+    for page_idx in range(page_count):
+        kept: list[_TextLine] = []
+        for ln in lines_by_page.get(page_idx, []):
+            norm_digits = normalize_running_text(ln.text, collapse_digits=True)
+            if is_long_symbol_noise(ln.text) and (
+                ln.is_vertical or norm_digits in repeated_symbol_keys
+            ):
+                removed += 1
+                continue
+            if ln.is_vertical and norm_digits in repeated_vertical_keys:
+                removed += 1
+                continue
+
+            band = (
+                "top"
+                if ln.y_ratio <= top_band_max
+                else ("bot" if ln.y_ratio >= bottom_band_min else None)
+            )
+            if band is not None:
+                if ln.font_size <= median_body_size * 1.50 and is_pdf_margin_page_number(
+                    ln.text, page_count=page_count
+                ):
+                    removed += 1
+                    continue
+                if ln.font_size <= median_body_size * 1.20 and (band, norm_digits) in running_keys:
+                    removed += 1
+                    continue
+            kept.append(ln)
+        cleaned[page_idx] = kept
+
+    return cleaned, removed
+
+
+_ENDS_WITH_PAGE_NUM_RE = re.compile(
+    r"(?:^|\s)(?:\d{1,4}|[ivxlcdm]{1,6})\s*$",
+    re.IGNORECASE,
+)
+
+
+def _detect_frontmatter_printed_toc_pages(
+    lines_by_page: dict[int, list[_TextLine]],
+    goto_links_by_page: dict[int, int],
+    *,
+    page_count: int,
+) -> tuple[set[int], str | None]:
+    """Detect front-matter printed TOC pages that lack dot leaders (e.g. LaTeX/Word TOCs).
+
+    Uses internal PDF ``LINK_GOTO`` link density and lines ending with printed page
+    numbers within front-matter pages so standalone ``contents.xhtml`` never gets
+    followed by a duplicate unlinked printed TOC dump.
+    """
+    if page_count < 3:
+        return set(), None
+
+    scan_limit = min(40, max(15, int(page_count * 0.15)), page_count)
+    toc_pages: set[int] = set()
+    detected_heading: str | None = None
+    in_toc_run = False
+
+    for page_idx in range(scan_limit):
+        lines = lines_by_page.get(page_idx, [])
+        if not lines:
+            continue
+
+        non_empty = len(lines)
+        end_num_lines = sum(
+            1
+            for ln in lines
+            if len(ln.text) <= 140 and _ENDS_WITH_PAGE_NUM_RE.search(ln.text.strip()) is not None
+        )
+        dot_toc_lines = sum(1 for ln in lines if is_toc_entry_line(ln.text))
+        if dot_toc_lines >= 2:
+            # Pages with dot-leader TOC entries are handled line-by-line by the inline TOC parser,
+            # preserving any surrounding front-matter notes on the same page.
+            in_toc_run = False
+            continue
+        end_num_ratio = end_num_lines / max(1, non_empty)
+        goto_links = goto_links_by_page.get(page_idx, 0)
+        heading_line = next((ln.text for ln in lines[:3] if is_inline_toc_heading(ln.text)), None)
+
+        is_strong_start = (goto_links >= 5 and end_num_lines >= 5 and end_num_ratio >= 0.35) or (
+            heading_line is not None
+            and (goto_links >= 3 or (end_num_lines >= 4 and end_num_ratio >= 0.40))
+        )
+        is_continuation = in_toc_run and (
+            (goto_links >= 3 and end_num_lines >= 3)
+            or (end_num_lines >= 4 and end_num_ratio >= 0.45)
+        )
+
+        if is_strong_start or is_continuation:
+            toc_pages.add(page_idx)
+            in_toc_run = True
+            if detected_heading is None and heading_line is not None:
+                detected_heading = heading_line.rstrip(":").strip()
+            continue
+
+        if in_toc_run:
+            # First real body page after a printed TOC run ends front-matter TOC scanning.
+            if sum(len(ln.text) for ln in lines) > 200 and goto_links < 3:
+                break
+            in_toc_run = False
+
+    return toc_pages, detected_heading
+
+
+_COVER_OUTLINE_TITLES = frozenset(
+    {"cover", "portada", "front cover", "cubierta", "title page", "portadilla"}
+)
+
+
+def _select_pdf_outline_chapters(
+    raw_toc: Sequence[Sequence[Any]],
+    *,
+    page_count: int,
+    outline_depth: int | None,
+    skip_page_zero_cover: bool = False,
+    skip_toc_outline: bool = False,
+    skip_pages: set[int] | None = None,
+) -> list[_OutlineChapter]:
+    """Select clean chapter boundaries from a PDF's native outline (``doc.get_toc()``).
+
+    When ``outline_depth`` is ``0``, returns ``[]`` (forces heuristic heading detection).
+    When ``outline_depth`` is ``None`` (auto), includes levels ``min_level`` and
+    ``min_level + 1`` when their total count is at most 80 entries; otherwise falls back
+    to ``min_level`` only to avoid exploding into hundreds of micro-sections.
+    """
+    if outline_depth == 0 or not raw_toc or page_count < 1:
+        return []
+
+    valid: list[_OutlineChapter] = []
+    for entry in raw_toc:
+        if len(entry) < 3:
+            continue
+        try:
+            level = int(entry[0])
+            page_1based = int(entry[2])
+        except (TypeError, ValueError):
+            continue
+        if level < 1 or not (1 <= page_1based <= page_count):
+            continue
+        raw_title = _sanitize_xml_text(str(entry[1] or "")).strip()
+        cleaned_title = clean_toc_label(raw_title).strip()
+        if not cleaned_title:
+            continue
+        page_idx = page_1based - 1
+        if (
+            skip_page_zero_cover
+            and page_idx == 0
+            and cleaned_title.casefold() in _COVER_OUTLINE_TITLES
+        ):
+            continue
+        if skip_toc_outline and (
+            is_inline_toc_heading(cleaned_title)
+            or (skip_pages is not None and page_idx in skip_pages)
+        ):
+            continue
+        valid.append(_OutlineChapter(level=level, title=cleaned_title, page_idx=page_idx))
+
+    if len(valid) < 2:
+        return []
+
+    min_level = min(e.level for e in valid)
+    if outline_depth is not None:
+        max_depth = outline_depth
+    else:
+        l1 = [e for e in valid if e.level <= min_level]
+        l1_l2 = [e for e in valid if e.level <= min_level + 1]
+        if 2 <= len(l1_l2) <= 80:
+            max_depth = min_level + 1
+        elif len(l1) >= 2:
+            max_depth = min_level
+        else:
+            max_depth = min_level + 1
+
+    filtered = [e for e in valid if e.level <= max_depth]
+    deduped: list[_OutlineChapter] = []
+    seen_keys: set[tuple[int, str]] = set()
+    for ch in filtered:
+        key = (ch.page_idx, normalize_running_text(ch.title, collapse_digits=False))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(ch)
+
+    return deduped if len(deduped) >= 2 else []
+
+
+def _match_outline_lines_on_page(
+    outline_entries: Sequence[_OutlineChapter],
+    page_lines: Sequence[_TextLine],
+) -> list[tuple[_OutlineChapter, int | None]]:
+    """Match each outline entry on a PDF page to its best matching text line index (if any)."""
+    if not outline_entries:
+        return []
+    if not page_lines:
+        return [(entry, None) for entry in outline_entries]
+
+    norm_lines = [normalize_running_text(ln.text, collapse_digits=False) for ln in page_lines]
+    matched: list[tuple[_OutlineChapter, int | None]] = []
+    search_start = 0
+
+    for entry in outline_entries:
+        norm_title = normalize_running_text(entry.title, collapse_digits=False)
+        best_idx: int | None = None
+        best_score = 0.0
+        for idx in range(search_start, len(page_lines)):
+            line_text = page_lines[idx].text.strip()
+            if len(line_text) > 160 or is_toc_entry_line(line_text):
+                continue
+            cand_norm = norm_lines[idx]
+            if not cand_norm:
+                continue
+            if cand_norm == norm_title:
+                best_idx = idx
+                best_score = 1.0
+                break
+            if len(norm_title) >= 4 and (
+                cand_norm.startswith(norm_title) or norm_title.startswith(cand_norm)
+            ):
+                ratio = min(len(cand_norm), len(norm_title)) / max(len(cand_norm), len(norm_title))
+                score = 0.85 + 0.14 * ratio
+            else:
+                score = SequenceMatcher(None, norm_title, cand_norm).ratio()
+            if score >= 0.72 and score > best_score:
+                best_score = score
+                best_idx = idx
+
+        matched.append((entry, best_idx))
+        if best_idx is not None:
+            search_start = best_idx + 1
+
+    return matched
+
+
+def _extract_page_tables_as_images(
+    pymupdf: ModuleType,
+    page: Any,
+    page_idx: int,
+    *,
+    dpi: int = 200,
+) -> tuple[list[_ImagePlacement], list[tuple[float, float, float, float]]]:
+    """Detect ruled multi-column PDF tables and rasterize each as a crisp inline PNG.
+
+    Returns ``(table_placements, table_bboxes)`` so callers can suppress the raw scrambled
+    text lines inside ``table_bboxes`` and embed the rendered table inline at ``y0``.
+    """
+    rect = page.rect
+    page_w = max(1.0, float(rect.width))
+    page_h = max(1.0, float(rect.height))
+    page_area = max(1.0, page_w * page_h)
+
+    finder = page.find_tables()
+    raw_tables = getattr(finder, "tables", None) or []
+    if not raw_tables:
+        return [], []
+
+    placements: list[_ImagePlacement] = []
+    bboxes: list[tuple[float, float, float, float]] = []
+
+    for tbl in raw_tables:
+        row_cnt = int(getattr(tbl, "row_count", 0) or 0)
+        col_cnt = int(getattr(tbl, "col_count", 0) or 0)
+        if row_cnt < 2 or col_cnt < 2:
+            continue
+
+        bbox = getattr(tbl, "bbox", None)
+        if not bbox or len(bbox) != 4:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        tbl_w = x1 - x0
+        tbl_h = y1 - y0
+        if tbl_w < 60.0 or tbl_h < 25.0:
+            continue
+
+        wr = tbl_w / page_w
+        hr = tbl_h / page_h
+        # Skip full-page decorative border frames with <= 2 columns
+        if wr > 0.92 and hr > 0.92 and col_cnt <= 2:
+            continue
+
+        rows = tbl.extract() or []
+        total_cells = max(1, row_cnt * col_cnt)
+        non_empty = sum(1 for row in rows for cell in (row or []) if cell and str(cell).strip())
+        if (non_empty / total_cells) < 0.35:
+            continue
+
+        pad = 4.0
+        clip_rect = pymupdf.Rect(
+            max(float(rect.x0), x0 - pad),
+            max(float(rect.y0), y0 - pad),
+            min(float(rect.x1), x1 + pad),
+            min(float(rect.y1), y1 + pad),
+        )
+        pixmap = page.get_pixmap(clip=clip_rect, dpi=dpi, alpha=False)
+        raw_png = bytes(pixmap.tobytes("png"))
+        digest = hashlib.sha256(raw_png).hexdigest()
+        placements.append(
+            _ImagePlacement(
+                page_idx=page_idx,
+                xref=-1,
+                sha256=digest,
+                area_ratio=min(1.0, (tbl_w * tbl_h) / page_area),
+                y0=max(y0, float(rect.y0)),
+                raw_bytes=raw_png,
+                pixel_width=int(getattr(pixmap, "width", 0) or 0),
+                pixel_height=int(getattr(pixmap, "height", 0) or 0),
+                is_table=True,
+            )
+        )
+        bboxes.append((x0, y0, x1, y1))
+
+    return placements, bboxes
+
+
+def _line_inside_any_bbox(
+    line: _TextLine,
+    bboxes: Sequence[tuple[float, float, float, float]],
+    *,
+    tol: float = 2.0,
+) -> bool:
+    """Return ``True`` if the center of ``line`` falls inside any of ``bboxes``."""
+    cx = (line.x0 + line.x1) / 2.0
+    cy = (line.y0 + line.y1) / 2.0
+    for x0, y0, x1, y1 in bboxes:
+        if (x0 - tol) <= cx <= (x1 + tol) and (y0 - tol) <= cy <= (y1 + tol):
+            return True
+    return False
+
+
+def _render_pdf_page_bytes(page: Any, *, dpi: int = 200) -> bytes:
+    """Rasterize a PDF page into opaque PNG bytes at the specified DPI."""
+    pixmap = page.get_pixmap(dpi=dpi, alpha=False)
+    return bytes(pixmap.tobytes("png"))
+
+
+def _should_auto_render_page_zero_cover(
+    *,
+    page_zero_images: Sequence[_ImagePlacement],
+    page_zero_drawings: int,
+    page_zero_lines: Sequence[_TextLine],
+) -> bool:
+    """Return ``True`` when page 1 looks like a composite, vector, or text-over-image cover."""
+    text_len = sum(len(ln.text) for ln in page_zero_lines)
+    if any(_NUMBERED_CHAPTER_RE.match(ln.text.strip()) for ln in page_zero_lines):
+        return False
+
+    max_img_area = max((img.area_ratio for img in page_zero_images), default=0.0)
+    sum_img_area = sum(img.area_ratio for img in page_zero_images)
+
+    # 1. Full-bleed background image with overlaid cover title/metadata (> 120 chars)
+    if max_img_area >= 0.45 and 120 < text_len <= 1200:
+        return True
+    # 2. Composite/mosaic cover assembled from multiple image slices
+    if len(page_zero_images) >= 2 and sum_img_area >= 0.15 and text_len <= 400:
+        return True
+    # 3. Vector-illustrated cover page
+    return page_zero_drawings >= 20 and text_len <= 300
 
 
 def _is_chapter_heading(
@@ -744,7 +1331,7 @@ def _join_wrapped_text(current: str, next_text: str) -> str:
 
 def _render_chapter_xhtml(
     title: str,
-    blocks: Sequence[str | _TrackedParagraph | _InlineTocBlock],
+    blocks: Sequence[str | _TrackedParagraph | _InlineTocBlock | _InlineImageBlock],
     *,
     anchor_id: str,
     show_heading: bool = True,
@@ -755,6 +1342,12 @@ def _render_chapter_xhtml(
     for block in blocks:
         if isinstance(block, _InlineTocBlock):
             body_parts.append(render_inline_toc_html(block.entries, heading=block.heading))
+        elif isinstance(block, _InlineImageBlock):
+            body_parts.append(
+                '  <figure class="inline-figure">'
+                f'<img src="{escape(block.image_href)}" alt="{escape(block.alt)}"/>'
+                "</figure>"
+            )
         elif isinstance(block, _TrackedParagraph):
             body_parts.append(f'  <p class="tracked">{escape(block.text)}</p>')
         else:
@@ -1005,7 +1598,7 @@ def pdf_to_epub(
     margin_bottom_ratio: float = 0.07,
     margin_left_ratio: float = 0.03,
     margin_right_ratio: float = 0.03,
-    min_illustration_area_ratio: float = 0.15,
+    min_illustration_area_ratio: float = 0.05,
     repeated_image_threshold: int = 3,
     heading_size_ratio: float = 1.35,
     paragraph_gap_ratio: float = 0.75,
@@ -1016,6 +1609,7 @@ def pdf_to_epub(
     cover_page: int | None = None,
     cover_image_index: int | None = None,
     cover_image: Path | str | None = None,
+    cover_render_page: int | None = None,
     fit_illustrations: bool = False,
     rotate_landscape: LandscapeRotateMode | str = LandscapeRotateMode.NONE,
     toc_page: TocPageMode | str = TocPageMode.STANDALONE,
@@ -1023,6 +1617,9 @@ def pdf_to_epub(
     title_page: bool = True,
     rebuild_inline_toc: bool | None = None,
     tracking: TrackingMode | str = TrackingMode.CSS,
+    tables: TableMode | str = TableMode.IMAGE,
+    clean_headers_footers: bool = True,
+    outline_depth: int | None = None,
 ) -> PdfConvertReport:
     """Convert a digitally typeset PDF into a clean, reflowable EPUB archive.
 
@@ -1068,18 +1665,38 @@ def pdf_to_epub(
         raise ValueError("repeated_image_threshold must be at least 2.")
     if cover_search_pages < 1:
         raise ValueError("cover_search_pages must be at least 1.")
-    if cover_image is not None and (cover_page is not None or cover_image_index is not None):
-        raise ValueError("Cannot specify cover_image together with cover_page/cover_image_index.")
+    if cover_image is not None and (
+        cover_page is not None or cover_image_index is not None or cover_render_page is not None
+    ):
+        raise ValueError(
+            "Cannot specify cover_image together with cover_page/cover_image_index/"
+            "cover_render_page."
+        )
+    if cover_render_page is not None and (cover_page is not None or cover_image_index is not None):
+        raise ValueError(
+            "Cannot specify cover_render_page together with cover_page/cover_image_index."
+        )
     if cover_page is not None and cover_page < 1:
         raise ValueError("cover_page is 1-based and must be at least 1.")
     if cover_image_index is not None and cover_image_index < 1:
         raise ValueError("cover_image_index is 1-based and must be at least 1.")
+    if cover_render_page is not None and cover_render_page < 1:
+        raise ValueError("cover_render_page is 1-based and must be at least 1.")
+    if outline_depth is not None and outline_depth < 0:
+        raise ValueError("outline_depth must be >= 0 (0 disables PDF outline splitting).")
     try:
         resolved_tracking = TrackingMode(tracking)
     except ValueError as exc:
         valid_modes = ", ".join(m.value for m in TrackingMode)
         raise ValueError(
             f"Invalid tracking mode {tracking!r}; expected one of: {valid_modes}."
+        ) from exc
+    try:
+        resolved_tables = TableMode(tables)
+    except ValueError as exc:
+        valid_table_modes = ", ".join(m.value for m in TableMode)
+        raise ValueError(
+            f"Invalid tables mode {tables!r}; expected one of: {valid_table_modes}."
         ) from exc
     try:
         resolved_toc_page = TocPageMode(toc_page)
@@ -1110,6 +1727,17 @@ def pdf_to_epub(
     pymupdf = _import_pymupdf()
 
     doc = pymupdf.open(str(src))
+    raw_toc: list[list[Any]] = []
+    rendered_explicit_cover_bytes: bytes | None = None
+    rendered_auto_cover_bytes: bytes | None = None
+    page_zero_drawings = 0
+    sampled_drawings_total = 0
+    sampled_inline_imgs_total = 0
+    sampled_chars_total = 0
+    sampled_page_count = 0
+    pages_without_text = 0
+    tables_rasterized = 0
+    table_images_by_page: dict[int, list[_ImagePlacement]] = defaultdict(list)
     try:
         meta = doc.metadata or {}
         resolved_title = (
@@ -1128,13 +1756,26 @@ def pdf_to_epub(
             or datetime.date.today().isoformat()
         )
         page_count = len(doc)
+        if cover_render_page is not None and cover_render_page > page_count:
+            raise ValueError(
+                f"cover_render_page={cover_render_page} is out of range for PDF with "
+                f"{page_count} page(s)."
+            )
+        raw_toc = list(doc.get_toc(simple=True) or [])
 
         lines_by_page: dict[int, list[_TextLine]] = {}
         images_by_page: dict[int, list[_ImagePlacement]] = {}
+        goto_links_by_page: dict[int, int] = {}
         all_lines: list[_TextLine] = []
 
         pages_by_xref: dict[int, set[int]] = defaultdict(set)
         pages_by_hash: dict[str, set[int]] = defaultdict(set)
+
+        sample_step = max(1, page_count // 30) if page_count > 0 else 1
+        sampled_indices: set[int] = set(list(range(0, page_count, sample_step))[:30])
+        if page_count > 0:
+            sampled_indices.add(0)
+        front_toc_scan_limit = min(40, max(15, int(page_count * 0.15)), page_count)
 
         for page_idx in range(page_count):
             page = doc[page_idx]
@@ -1147,16 +1788,110 @@ def pdf_to_epub(
                 margin_right_ratio=margin_right_ratio,
                 tracking=resolved_tracking,
             )
-            lines_by_page[page_idx] = page_lines
-            all_lines.extend(page_lines)
 
-            placements = _extract_page_images(doc, page, page_idx)
+            goto_links = 0
+            if page_idx < front_toc_scan_limit:
+                goto_links = sum(
+                    1
+                    for lk in (page.get_links() or [])
+                    if lk.get("kind") == getattr(pymupdf, "LINK_GOTO", 1)
+                )
+                goto_links_by_page[page_idx] = goto_links
+
+            placements, inline_img_cnt = _extract_page_images(
+                doc, page, page_idx, has_text_lines=bool(page_lines)
+            )
             images_by_page[page_idx] = placements
             for plc in placements:
                 pages_by_xref[plc.xref].add(page_idx)
                 pages_by_hash[plc.sha256].add(page_idx)
+
+            page_chars = sum(len(ln.text) for ln in page_lines)
+            cdrawings_fn = getattr(page, "get_cdrawings", None)
+            drawings_cnt: int | None = None
+            if page_idx in sampled_indices or (
+                resolved_tables is TableMode.IMAGE and page_chars >= 15 and goto_links < 5
+            ):
+                drawings_cnt = len(
+                    cdrawings_fn() if callable(cdrawings_fn) else page.get_drawings()
+                )
+
+            # Rasterize ruled multi-column tables inline and suppress their scrambled cell text
+            if (
+                resolved_tables is TableMode.IMAGE
+                and drawings_cnt is not None
+                and 6 <= drawings_cnt <= 800
+                and page_chars >= 15
+                and goto_links < 5
+                and not (page_idx == 0 and page_count > 1 and extract_cover)
+            ):
+                tbl_plcs, tbl_bboxes = _extract_page_tables_as_images(
+                    pymupdf, page, page_idx, dpi=200
+                )
+                if tbl_plcs:
+                    table_images_by_page[page_idx].extend(tbl_plcs)
+                    tables_rasterized += len(tbl_plcs)
+                    page_lines = [
+                        ln for ln in page_lines if not _line_inside_any_bbox(ln, tbl_bboxes)
+                    ]
+
+            lines_by_page[page_idx] = page_lines
+            all_lines.extend(page_lines)
+
+            if page_idx > 0 and page_chars < 20 and (placements or inline_img_cnt > 0):
+                pages_without_text += 1
+
+            if page_idx in sampled_indices:
+                d_cnt = drawings_cnt if drawings_cnt is not None else len(page.get_drawings())
+                if page_idx == 0:
+                    page_zero_drawings = d_cnt
+                sampled_drawings_total += d_cnt
+                sampled_inline_imgs_total += inline_img_cnt
+                sampled_chars_total += page_chars
+                sampled_page_count += 1
+
+        if cover_render_page is not None:
+            rendered_explicit_cover_bytes = _render_pdf_page_bytes(
+                doc[cover_render_page - 1], dpi=200
+            )
+        elif (
+            extract_cover
+            and cover_image is None
+            and cover_page is None
+            and cover_image_index is None
+            and page_count >= 1
+            and _should_auto_render_page_zero_cover(
+                page_zero_images=images_by_page.get(0, []),
+                page_zero_drawings=page_zero_drawings,
+                page_zero_lines=lines_by_page.get(0, []),
+            )
+        ):
+            rendered_auto_cover_bytes = _render_pdf_page_bytes(doc[0], dpi=200)
     finally:
         doc.close()
+
+    warnings: list[str] = []
+    if sampled_page_count > 0:
+        avg_drawings = sampled_drawings_total / sampled_page_count
+        avg_inline_imgs = sampled_inline_imgs_total / sampled_page_count
+        avg_chars = sampled_chars_total / sampled_page_count
+        if (avg_drawings >= 150.0 and avg_chars < 600.0) or (
+            avg_inline_imgs >= 0.5 and avg_chars < 600.0
+        ):
+            warnings.append(
+                f"High vector/fixed-layout density detected (~{avg_drawings:.0f} vector drawings "
+                f"and ~{avg_chars:.0f} text chars per page, "
+                f"{avg_inline_imgs:.1f} inline images/page). "
+                "This PDF appears to be fixed-layout or heavily vector-illustrated; "
+                "reflowable EPUB conversion may lose visual layout fidelity."
+            )
+    if page_count >= 3 and (pages_without_text / page_count) >= 0.30:
+        pct = (pages_without_text / page_count) * 100.0
+        warnings.append(
+            f"{pct:.0f}% of pages ({pages_without_text}/{page_count}) have no selectable text "
+            "layer (scanned/rasterized or outlined vector text). Those pages can only export "
+            "embedded images; run OCR or view as fixed-layout PDF for full fidelity."
+        )
 
     # Classify images: filter repeated headers/watermarks and tiny icons
     effective_repeat = (
@@ -1179,8 +1914,23 @@ def pdf_to_epub(
                 discarded_small += 1
                 continue
             kept_images_by_page[page_idx].append(plc)
+        if page_idx in table_images_by_page:
+            kept_images_by_page[page_idx].extend(table_images_by_page[page_idx])
+            kept_images_by_page[page_idx].sort(key=lambda p: p.y0)
 
-    # Typography baseline across extracted body lines
+    # Typography baseline & optional running header/footer/page-number cleanup
+    initial_median_body_size = (
+        statistics.median([ln.font_size for ln in all_lines]) if all_lines else 11.0
+    )
+    headers_footers_removed = 0
+    if clean_headers_footers and page_count >= 2:
+        lines_by_page, headers_footers_removed = _strip_pdf_running_headers_footers(
+            lines_by_page,
+            page_count=page_count,
+            median_body_size=initial_median_body_size,
+        )
+        all_lines = [ln for p_idx in range(page_count) for ln in lines_by_page.get(p_idx, [])]
+
     if all_lines:
         body_sizes = [ln.font_size for ln in all_lines]
         median_body_size = statistics.median(body_sizes)
@@ -1201,20 +1951,25 @@ def pdf_to_epub(
     image_assets: list[_ImageAsset] = []
     has_cover = False
     cover_dimensions: tuple[int, int] | None = None
+    cover_source = "none"
 
     # Cover resolution priority:
     # 1. Explicit external `cover_image` (supports TIFF, PNG, WebP, BMP, GIF, JPG -> JPEG)
-    # 2. Explicit 1-based `cover_page` inside the PDF (errors if page has no image)
-    # 3. Automatic sidecar image with same stem next to the PDF (e.g. Book.pdf + Book.tiff)
-    # 4. Auto-detect within the first `cover_search_pages` (default 5) before chapters start
+    # 2. Explicit 1-based `cover_render_page` rasterized with PyMuPDF
+    # 3. Explicit 1-based `cover_page` inside the PDF (errors if page has no image)
+    # 4. Automatic sidecar image with same stem next to the PDF (e.g. Book.pdf + Book.tiff)
+    # 5. Auto-detect embedded cover within the first `cover_search_pages` (default 5)
+    # 6. Automatic rasterized page-1 fallback for composite / vector / text-over-image covers
     def _attach_cover_asset(
         cov_bytes: bytes,
         cov_ext: str,
         cov_mtype: str,
         cov_w: int,
         cov_h: int,
+        *,
+        source: str,
     ) -> None:
-        nonlocal has_cover, cover_dimensions
+        nonlocal has_cover, cover_dimensions, cover_source
         cover_rel = f"images/cover{cov_ext}"
         image_assets.append(
             _ImageAsset(
@@ -1244,6 +1999,37 @@ def pdf_to_epub(
         )
         has_cover = True
         cover_dimensions = (cov_w, cov_h)
+        cover_source = source
+
+    def _attach_rendered_cover(raw_png: bytes, rendered_idx: int) -> None:
+        if parsed_cover_size is not None:
+            cov_bytes, cov_w, cov_h = normalize_cover_bytes(
+                raw_png,
+                parsed_cover_size,
+                quality=max(jpeg_quality, 85),
+            )
+            _attach_cover_asset(
+                cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h, source="rendered_page"
+            )
+        else:
+            cov_bytes, cov_ext, cov_mtype, cov_w, cov_h = _prepare_illustration_bytes(
+                raw_png,
+                jpeg_quality=max(jpeg_quality, 85),
+                fit_portrait=False,
+            )
+            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h, source="rendered_page")
+        # Avoid duplicating cover artwork slices as interior illustrations.
+        kept_images_by_page[rendered_idx] = []
+        if rendered_idx == 0:
+            p0_lines = lines_by_page.get(0, [])
+            p0_chars = sum(len(ln.text) for ln in p0_lines)
+            p0_max_line = max((len(ln.text) for ln in p0_lines), default=0)
+            has_toc_or_chapter = any(
+                is_toc_entry_line(ln.text) or _NUMBERED_CHAPTER_RE.match(ln.text.strip())
+                for ln in p0_lines
+            )
+            if p0_chars <= 800 and p0_max_line <= 280 and not has_toc_or_chapter:
+                lines_by_page[0] = []
 
     if cover_image is not None:
         cov_bytes, cov_w, cov_h = load_external_cover_bytes(
@@ -1251,7 +2037,9 @@ def pdf_to_epub(
             cover_size=cover_size,
             quality=max(jpeg_quality, 85),
         )
-        _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+        _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h, source="external")
+    elif cover_render_page is not None and rendered_explicit_cover_bytes is not None:
+        _attach_rendered_cover(rendered_explicit_cover_bytes, cover_render_page - 1)
     elif cover_page is not None or cover_image_index is not None:
         target_cover_page = cover_page if cover_page is not None else 1
         if target_cover_page > page_count:
@@ -1283,14 +2071,14 @@ def pdf_to_epub(
                 parsed_cover_size,
                 quality=max(jpeg_quality, 85),
             )
-            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h, source="embedded")
         else:
             cov_bytes, cov_ext, cov_mtype, cov_w, cov_h = _prepare_illustration_bytes(
                 chosen.raw_bytes,
                 jpeg_quality=max(jpeg_quality, 85),
                 fit_portrait=False,
             )
-            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h)
+            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h, source="embedded")
     elif extract_cover and page_count >= 1:
         sidecar = find_sidecar_cover_image(src)
         if sidecar is not None:
@@ -1299,7 +2087,7 @@ def pdf_to_epub(
                 cover_size=cover_size,
                 quality=max(jpeg_quality, 85),
             )
-            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h, source="sidecar")
         else:
             search_limit = min(cover_search_pages, page_count)
             for cand_idx in range(search_limit):
@@ -1317,7 +2105,9 @@ def pdf_to_epub(
                                 parsed_cover_size,
                                 quality=max(jpeg_quality, 85),
                             )
-                            _attach_cover_asset(cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h)
+                            _attach_cover_asset(
+                                cov_bytes, ".jpg", "image/jpeg", cov_w, cov_h, source="embedded"
+                            )
                         else:
                             cov_bytes, cov_ext, cov_mtype, cov_w, cov_h = (
                                 _prepare_illustration_bytes(
@@ -1326,7 +2116,9 @@ def pdf_to_epub(
                                     fit_portrait=False,
                                 )
                             )
-                            _attach_cover_asset(cov_bytes, cov_ext, cov_mtype, cov_w, cov_h)
+                            _attach_cover_asset(
+                                cov_bytes, cov_ext, cov_mtype, cov_w, cov_h, source="embedded"
+                            )
                         break
 
                 starts_story = cand_text_len > 450 or any(
@@ -1334,6 +2126,38 @@ def pdf_to_epub(
                 )
                 if starts_story:
                     break
+
+            if not has_cover and rendered_auto_cover_bytes is not None:
+                _attach_rendered_cover(rendered_auto_cover_bytes, 0)
+
+    # Suppress front-matter no-leader printed TOC pages when generating standalone contents.xhtml
+    frontmatter_toc_pages: set[int] = set()
+    frontmatter_toc_heading: str | None = None
+    if resolved_toc_page is TocPageMode.STANDALONE:
+        frontmatter_toc_pages, frontmatter_toc_heading = _detect_frontmatter_printed_toc_pages(
+            lines_by_page,
+            goto_links_by_page,
+            page_count=page_count,
+        )
+        for toc_p_idx in frontmatter_toc_pages:
+            lines_by_page[toc_p_idx] = []
+
+    # Resolve optional native PDF outline chapters (doc.get_toc())
+    outline_chapters = _select_pdf_outline_chapters(
+        raw_toc,
+        page_count=page_count,
+        outline_depth=outline_depth,
+        skip_page_zero_cover=(
+            has_cover and cover_source in {"embedded", "rendered_page"} and not lines_by_page.get(0)
+        ),
+        skip_toc_outline=(resolved_toc_page is TocPageMode.STANDALONE),
+        skip_pages=frontmatter_toc_pages,
+    )
+    outline_by_page: dict[int, list[_OutlineChapter]] = defaultdict(list)
+    for out_ch in outline_chapters:
+        outline_by_page[out_ch.page_idx].append(out_ch)
+    use_outline = bool(outline_by_page)
+    outline_chapters_used = 0
 
     chapter_counter = 0
     toc_chapter_counter = 0
@@ -1514,60 +2338,201 @@ def pdf_to_epub(
                 )
             )
 
+    def _embed_inline_image(plc: _ImagePlacement) -> None:
+        nonlocal illus_counter, prev_line
+        _flush_pending_toc()
+        _flush_paragraph()
+        illus_counter += 1
+        img_bytes, ext, media_type, _img_w, _img_h = _prepare_illustration_bytes(
+            plc.raw_bytes,
+            jpeg_quality=jpeg_quality,
+            fit_portrait=False,
+            rotate_landscape=LandscapeRotateMode.NONE,
+            target_size=illus_target_size,
+        )
+        img_id = f"img_{illus_counter:03d}"
+        img_rel = f"images/illustration_{illus_counter:03d}{ext}"
+        image_assets.append(
+            _ImageAsset(
+                item_id=img_id,
+                filename=img_rel,
+                media_type=media_type,
+                data=img_bytes,
+            )
+        )
+        chapter = _ensure_current_chapter()
+        chapter.blocks.append(_InlineImageBlock(image_href=img_rel, alt=f"Figure {illus_counter}"))
+        prev_line = None
+
+    def _start_outline_chapter(
+        entry: _OutlineChapter,
+        matched_line: _TextLine | None = None,
+    ) -> None:
+        nonlocal current_chapter, continuing_after_illustration, outline_chapters_used, prev_line
+        _flush_chapter()
+        current_chapter = _ChapterDraft(
+            title=entry.title,
+            in_toc=True,
+            from_heading=True,
+            heading_is_bold=matched_line.is_bold if matched_line is not None else True,
+            heading_is_italic=matched_line.is_italic if matched_line is not None else False,
+            heading_is_tracked=matched_line.is_tracked if matched_line is not None else False,
+        )
+        continuing_after_illustration = False
+        outline_chapters_used += 1
+        prev_line = matched_line
+
+    queued_outline: _OutlineChapter | None = None
+
     for page_idx in range(page_count):
         page_lines = lines_by_page.get(page_idx, [])
         page_illus = kept_images_by_page.get(page_idx, [])
+        page_outlines = outline_by_page.get(page_idx, []) if use_outline else []
 
         # If a page holds full-page illustration(s) and no body text, emit dedicated page(s)
         if page_illus and not page_lines:
+            if all(p.is_table for p in page_illus):
+                for tbl_plc in page_illus:
+                    _embed_inline_image(tbl_plc)
+                continue
+            if page_outlines:
+                _flush_chapter()
+                queued_outline = page_outlines[-1]
             _emit_illustrations(page_illus)
             prev_line = None
             continue
 
-        for line in page_lines:
-            if detect_printed_toc:
-                toc_entry = parse_toc_entry_line(line.text)
-                if toc_entry is not None:
-                    pending_toc_entries.append(toc_entry)
-                    pending_toc_lines.append(line)
-                    continue
-                if pending_toc_entries:
-                    _flush_pending_toc()
+        if use_outline and not page_lines:
+            if page_outlines:
+                queued_outline = page_outlines[-1]
+            continue
 
-            if _is_chapter_heading(
-                line,
-                median_body_size=median_body_size,
-                heading_size_ratio=heading_size_ratio,
+        # On mixed text+image pages, embed inline figures & tables in exact vertical order (y0)
+        # while keeping true full-page plates (or full-width landscape spreads with minimal text)
+        # as dedicated centered SVG pages so rotate_landscape can rotate spreads for Kindle/Kobo.
+        page_text_chars = sum(len(ln.text) for ln in page_lines)
+        inline_figs: list[_ImagePlacement] = []
+        standalone_plates: list[_ImagePlacement] = []
+        for plc in page_illus:
+            is_landscape_plate = (
+                plc.area_ratio >= 0.40 and plc.pixel_width > plc.pixel_height * 1.15
+            )
+            if (
+                not plc.is_table
+                and page_text_chars < 80
+                and (plc.area_ratio >= 0.65 or is_landscape_plate)
             ):
-                # Merge consecutive heading lines on the same page before body starts
-                if (
-                    current_chapter is not None
-                    and current_chapter.in_toc
-                    and not current_chapter.blocks
-                    and not current_para
-                    and prev_line is not None
-                    and prev_line.page_idx == line.page_idx
-                ):
-                    current_chapter.title = f"{current_chapter.title} — {line.text}"
+                standalone_plates.append(plc)
+            else:
+                inline_figs.append(plc)
+        inline_figs.sort(key=lambda p: p.y0)
+        fig_cursor = 0
+
+        if use_outline:
+            matched_outlines = _match_outline_lines_on_page(page_outlines, page_lines)
+            by_line_idx: dict[int, list[_OutlineChapter]] = defaultdict(list)
+            leading_unmatched: list[_OutlineChapter] = []
+            trailing_unmatched: list[_OutlineChapter] = []
+            seen_any_match = False
+
+            for out_entry, m_idx in matched_outlines:
+                if m_idx is not None:
+                    by_line_idx[m_idx].append(out_entry)
+                    seen_any_match = True
+                elif not seen_any_match:
+                    leading_unmatched.append(out_entry)
                 else:
-                    _flush_chapter()
-                    current_chapter = _ChapterDraft(
-                        title=line.text,
-                        in_toc=True,
-                        from_heading=True,
-                        heading_is_bold=line.is_bold,
-                        heading_is_italic=line.is_italic,
-                        heading_is_tracked=line.is_tracked,
-                    )
-                    continuing_after_illustration = False
-                prev_line = line
-                continue
+                    trailing_unmatched.append(out_entry)
 
-            _append_body_line(line)
+            if leading_unmatched:
+                queued_outline = None
+                for out_entry in leading_unmatched:
+                    _start_outline_chapter(out_entry)
+            elif queued_outline is not None and 0 not in by_line_idx:
+                _start_outline_chapter(queued_outline)
+                queued_outline = None
 
-        # Emit any large illustrations that shared a page with text after the page's text
-        if page_illus:
-            _emit_illustrations(page_illus)
+            for line_idx, line in enumerate(page_lines):
+                while fig_cursor < len(inline_figs) and inline_figs[fig_cursor].y0 <= line.y0:
+                    _embed_inline_image(inline_figs[fig_cursor])
+                    fig_cursor += 1
+
+                if line_idx in by_line_idx:
+                    queued_outline = None
+                    for out_entry in by_line_idx[line_idx]:
+                        _start_outline_chapter(out_entry, matched_line=line)
+                    continue
+
+                if detect_printed_toc:
+                    toc_entry = parse_toc_entry_line(line.text)
+                    if toc_entry is not None:
+                        pending_toc_entries.append(toc_entry)
+                        pending_toc_lines.append(line)
+                        continue
+                    if pending_toc_entries:
+                        _flush_pending_toc()
+
+                _append_body_line(line)
+
+            while fig_cursor < len(inline_figs):
+                _embed_inline_image(inline_figs[fig_cursor])
+                fig_cursor += 1
+
+            for out_entry in trailing_unmatched:
+                _start_outline_chapter(out_entry)
+        else:
+            for line in page_lines:
+                while fig_cursor < len(inline_figs) and inline_figs[fig_cursor].y0 <= line.y0:
+                    _embed_inline_image(inline_figs[fig_cursor])
+                    fig_cursor += 1
+
+                if detect_printed_toc:
+                    toc_entry = parse_toc_entry_line(line.text)
+                    if toc_entry is not None:
+                        pending_toc_entries.append(toc_entry)
+                        pending_toc_lines.append(line)
+                        continue
+                    if pending_toc_entries:
+                        _flush_pending_toc()
+
+                if _is_chapter_heading(
+                    line,
+                    median_body_size=median_body_size,
+                    heading_size_ratio=heading_size_ratio,
+                ):
+                    # Merge consecutive heading lines on the same page before body starts
+                    if (
+                        current_chapter is not None
+                        and current_chapter.in_toc
+                        and not current_chapter.blocks
+                        and not current_para
+                        and prev_line is not None
+                        and prev_line.page_idx == line.page_idx
+                    ):
+                        current_chapter.title = f"{current_chapter.title} — {line.text}"
+                    else:
+                        _flush_chapter()
+                        current_chapter = _ChapterDraft(
+                            title=line.text,
+                            in_toc=True,
+                            from_heading=True,
+                            heading_is_bold=line.is_bold,
+                            heading_is_italic=line.is_italic,
+                            heading_is_tracked=line.is_tracked,
+                        )
+                        continuing_after_illustration = False
+                    prev_line = line
+                    continue
+
+                _append_body_line(line)
+
+            while fig_cursor < len(inline_figs):
+                _embed_inline_image(inline_figs[fig_cursor])
+                fig_cursor += 1
+
+        # Emit any full-page standalone plates that shared a page with minimal caption text
+        if standalone_plates:
+            _emit_illustrations(standalone_plates)
             prev_line = None
 
     _flush_chapter()
@@ -1635,18 +2600,29 @@ def pdf_to_epub(
 
     extracted_toc_block: _InlineTocBlock | None = None
     if resolved_toc_page is TocPageMode.STANDALONE:
+        merged_toc_heading: str | None = None
+        merged_toc_entries: list[InlineTocEntry] = []
         for item in list(pending_spine):
             if not isinstance(item, _PendingChapter):
                 continue
-            for blk_idx, blk in enumerate(item.draft.blocks):
+            remaining_blocks: list[
+                str | _TrackedParagraph | _InlineTocBlock | _InlineImageBlock
+            ] = []
+            for blk in item.draft.blocks:
                 if isinstance(blk, _InlineTocBlock):
-                    extracted_toc_block = blk
-                    del item.draft.blocks[blk_idx]
-                    if not item.draft.blocks and not item.draft.in_toc:
-                        pending_spine.remove(item)
-                    break
-            if extracted_toc_block is not None:
-                break
+                    if merged_toc_heading is None and blk.heading:
+                        merged_toc_heading = blk.heading
+                    merged_toc_entries.extend(blk.entries)
+                else:
+                    remaining_blocks.append(blk)
+            if len(remaining_blocks) != len(item.draft.blocks):
+                item.draft.blocks = remaining_blocks
+                if not item.draft.blocks and not item.draft.in_toc:
+                    pending_spine.remove(item)
+        if merged_toc_entries:
+            extracted_toc_block = _InlineTocBlock(
+                heading=merged_toc_heading, entries=merged_toc_entries
+            )
 
     # Finalize target list from all real TOC-eligible chapters
     chapter_targets = [
@@ -1677,10 +2653,20 @@ def pdf_to_epub(
         has_title_page = True
 
     if resolved_toc_page is TocPageMode.STANDALONE:
+        use_printed_toc = False
+        linked_entries: list[InlineTocEntry] = []
+        linked_cnt = 0
         if extracted_toc_block is not None:
             linked_entries, linked_cnt = link_toc_entries(
                 extracted_toc_block.entries, chapter_targets
             )
+            link_ratio = linked_cnt / max(1, len(extracted_toc_block.entries))
+            low_link_fallback = bool(chapter_targets) and (
+                linked_cnt == 0 or (len(chapter_targets) >= 2 and link_ratio < 0.25)
+            )
+            use_printed_toc = not low_link_fallback
+
+        if extracted_toc_block is not None and use_printed_toc:
             final_toc_title, toc_title_fallback_used = resolve_toc_title(
                 toc_title, extracted_toc_block.heading, language
             )
@@ -1705,7 +2691,14 @@ def pdf_to_epub(
             generated_entries = [
                 InlineTocEntry(label=target.title, href=target.href) for target in chapter_targets
             ]
-            final_toc_title, toc_title_fallback_used = resolve_toc_title(toc_title, None, language)
+            detected_heading = (
+                extracted_toc_block.heading
+                if extracted_toc_block and extracted_toc_block.heading
+                else frontmatter_toc_heading
+            )
+            final_toc_title, toc_title_fallback_used = resolve_toc_title(
+                toc_title, detected_heading, language
+            )
             toc_page_title = final_toc_title
             toc_page_source = "generated"
             inline_toc_blocks_rebuilt = 1
@@ -1746,7 +2739,7 @@ def pdf_to_epub(
 
         _emit_frontmatter_pages()
         eligible_targets = [t for t in chapter_targets if t.href != entry.filename]
-        resolved_blocks: list[str | _TrackedParagraph | _InlineTocBlock] = []
+        resolved_blocks: list[str | _TrackedParagraph | _InlineTocBlock | _InlineImageBlock] = []
         for blk in entry.draft.blocks:
             if isinstance(blk, _InlineTocBlock):
                 linked_entries, linked_cnt = link_toc_entries(blk.entries, eligible_targets)
@@ -1883,10 +2876,15 @@ def pdf_to_epub(
         audit_after=audit_after,
         has_cover=has_cover,
         cover_dimensions=cover_dimensions,
+        cover_source=cover_source,
         has_title_page=has_title_page,
         toc_page_source=toc_page_source,
         toc_page_title=toc_page_title,
         toc_title_fallback_used=toc_title_fallback_used,
         inline_toc_blocks_rebuilt=inline_toc_blocks_rebuilt,
         inline_toc_entries_linked=inline_toc_entries_linked,
+        headers_footers_removed=headers_footers_removed,
+        outline_chapters_used=outline_chapters_used,
+        tables_rasterized=tables_rasterized,
+        warnings=warnings,
     )

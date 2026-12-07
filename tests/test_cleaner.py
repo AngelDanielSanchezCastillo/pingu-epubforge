@@ -500,3 +500,91 @@ def test_forge_presets_and_explicit_overrides(
     # 5. Invalid preset name raises actionable ValueError
     with pytest.raises(ValueError, match="Invalid forge preset"):
         forge_epub(src, output_path=tmp_path / "bad.epub", preset="unknown")
+
+
+def test_clean_text_headers_removes_running_headers_and_page_numbers_safely(
+    epub_builder: Callable[..., Path],
+    tmp_path: Path,
+) -> None:
+    """clean_text_headers strips running headers & page numbers while protecting dividers/prose."""
+    chapters = [
+        SyntheticChapter(
+            filename=f"ch{idx}.xhtml",
+            title=f"Chapter {idx}",
+            ncx_src=f"ch{idx}.xhtml#page_{idx}",
+            body_html=(
+                f'<p id="page_{idx}">- {idx} -</p>\n'
+                "<p>Synthetic Running Header</p>\n"
+                f"<p>Synthetic Footer — {idx + 10}</p>\n"
+                "<p>--`,`,````,````````,``,,`,,,-`-`,,`,,`,`,,`-</p>\n"
+                f"<h1>Chapter {idx}</h1>\n"
+                f"<p>Chapter {idx}</p>\n"
+                "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>\n"
+                "<p>* * *</p>\n"
+                "<p>—Repeated dialogue line.</p>\n"
+                f"<p>{idx + 20}</p>\n"
+                "<p>1984</p>\n"
+                f"<p>Página {idx}</p>"
+            ),
+        )
+        for idx in range(1, 7)
+    ]
+    epub_path = epub_builder(tmp_path / "running_text.epub", chapters=chapters)
+
+    # 1. Dry-run previews text candidates without modifying the source
+    dry_report = clean_epub(epub_path, dry_run=True, min_repeats=5, clean_text_headers=True)
+    assert dry_report.dry_run is True
+    assert dry_report.output_path is None
+    assert len(dry_report.text_candidates) >= 3
+    assert dry_report.removed_text_nodes >= 20
+
+    # 2. Applied clean removes repeated headers & page numbers, migrates anchors, keeps dividers
+    applied = clean_epub(
+        epub_path,
+        output_path=tmp_path / "running_text.cleaned.epub",
+        min_repeats=5,
+        clean_text_headers=True,
+    )
+    assert applied.audit_after is not None
+    assert applied.audit_after.is_valid is True
+    assert applied.removed_text_nodes >= 24
+    assert {m.anchor_id for m in applied.migrated_anchors} == {f"page_{i}" for i in range(1, 7)}
+
+    with zipfile.ZipFile(tmp_path / "running_text.cleaned.epub", "r") as zf:
+        ch1 = zf.read("OEBPS/ch1.xhtml").decode("utf-8")
+        assert "Synthetic Running Header" not in ch1
+        assert "Synthetic Footer" not in ch1
+        assert ",,`,," not in ch1
+        assert "- 1 -" not in ch1
+        assert "Página 1" not in ch1
+        assert "<p>21</p>" not in ch1
+        # Protected legitimate content must remain intact
+        assert 'id="page_1"' in ch1
+        assert "* * *" in ch1
+        assert "—Repeated dialogue line." in ch1
+        assert "<p>Chapter 1</p>" in ch1
+        assert "<p>1984</p>" in ch1
+        assert "Lorem ipsum dolor sit amet" in ch1
+
+    # 3. Forge presets (standard/kindle/pingu) enable clean_text_headers automatically;
+    #    preset="none" keeps it off; explicit clean_text_headers=False overrides preset="pingu".
+    forged_pingu = forge_epub(
+        epub_path,
+        output_path=tmp_path / "running_pingu.epub",
+        preset="pingu",
+        compress=False,
+    )
+    assert forged_pingu.audit_after.is_valid is True
+    assert forged_pingu.clean_report is not None
+    assert forged_pingu.clean_report.removed_text_nodes >= 24
+
+    forged_override = forge_epub(
+        epub_path,
+        output_path=tmp_path / "running_override.epub",
+        preset="pingu",
+        clean_text_headers=False,
+        compress=False,
+    )
+    assert forged_override.audit_after.is_valid is True
+    assert forged_override.clean_report is not None
+    assert forged_override.clean_report.removed_text_nodes == 0

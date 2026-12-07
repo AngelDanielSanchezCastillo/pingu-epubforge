@@ -17,7 +17,7 @@ runner = CliRunner()
 
 def test_version_single_source_of_truth() -> None:
     """Package __version__ matches installed distribution metadata."""
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.3.0"
     assert pingu_epubforge.__version__ == __version__
     assert pkg_version("pingu-epubforge") == __version__
 
@@ -385,3 +385,43 @@ def test_cli_forge_presets_and_overrides(
     assert payload["clean_report"] is not None
     assert payload["fix_report"]["toc_page_title"] == "Contenido"
     assert payload["audit_after"]["is_valid"] is True
+
+
+def test_cli_v030_flags_clean_text_headers_outline_and_cover_render(
+    synthetic_novel_pdf: Path,
+    valid_epub: Path,
+    tmp_path: Path,
+) -> None:
+    """CLI exposes v0.3.0 flags (--clean-text-headers, --outline-depth, --cover-render-page)."""
+    res_clean = runner.invoke(
+        app,
+        ["clean", str(valid_epub), "--dry-run", "--clean-text-headers", "--json"],
+    )
+    assert res_clean.exit_code == 0
+    clean_data = json.loads(res_clean.stdout)
+    assert "text_candidates" in clean_data
+    assert "removed_text_nodes" in clean_data
+
+    out_pdf = tmp_path / "cli_v030.epub"
+    res_pdf = runner.invoke(
+        app,
+        [
+            "pdf2epub",
+            str(synthetic_novel_pdf),
+            "-o",
+            str(out_pdf),
+            "--cover-render-page",
+            "1",
+            "--outline-depth",
+            "0",
+            "--clean-headers-footers",
+            "--json",
+        ],
+    )
+    assert res_pdf.exit_code == 0
+    pdf_data = json.loads(res_pdf.stdout)
+    assert pdf_data["has_cover"] is True
+    assert pdf_data["cover_source"] == "rendered_page"
+    assert pdf_data["outline_chapters_used"] == 0
+    assert "warnings" in pdf_data
+    assert pdf_data["audit_after"]["is_valid"] is True

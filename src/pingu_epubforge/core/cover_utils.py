@@ -800,6 +800,8 @@ def _inspect_and_fit_illustration(
     large_image_dims: dict[str, tuple[int, int]],
     fitted_images: set[str],
     rotated_images: set[str],
+    min_side: int = 350,
+    min_pixels: int = 200_000,
 ) -> tuple[int, int] | None:
     """Return ``(w, h)`` if ``img_path`` is a large illustration, rotating/fitting if enabled."""
     if img_path in checked_images:
@@ -828,7 +830,7 @@ def _inspect_and_fit_illustration(
                     and extrema[0] < 255
                 )
 
-            if min(w, h) < 350 or (w * h) < 200_000:
+            if min(w, h) < min_side or (w * h) < min_pixels:
                 return None
 
             working_bytes = archive.files[img_path]
@@ -941,6 +943,8 @@ def normalize_epub_illustrations(
                         large_image_dims=large_image_dims,
                         fitted_images=fitted_images,
                         rotated_images=rotated_images,
+                        min_side=150,
+                        min_pixels=40_000,
                     )
                     if dims is not None:
                         title_el = next(
@@ -998,6 +1002,8 @@ def normalize_epub_illustrations(
                             large_image_dims=large_image_dims,
                             fitted_images=fitted_images,
                             rotated_images=rotated_images,
+                            min_side=150,
+                            min_pixels=40_000,
                         )
                         if dims is not None and (
                             img_path in rotated_images or img_path in fitted_images
@@ -1014,6 +1020,9 @@ def normalize_epub_illustrations(
         for elem in body.iter():
             tag = local_name(elem.tag)
             if tag not in {"p", "div", "figure"}:
+                continue
+            if tag == "figure" and "inline-figure" in (elem.get("class") or "").split():
+                # Keep inline figures & rasterized tables unrotated and uncropped in reading flow.
                 continue
             children = list(elem)
             if len(children) != 1 or local_name(children[0].tag) != "img":

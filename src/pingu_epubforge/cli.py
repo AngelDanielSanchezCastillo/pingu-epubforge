@@ -25,6 +25,7 @@ from pingu_epubforge.core.models import (
     MetadataReport,
     PdfConvertReport,
     Severity,
+    TableMode,
     TocPageMode,
     TrackingMode,
 )
@@ -186,6 +187,7 @@ def _render_clean_report(report: CleanReport) -> None:
         f"[bold]Removed files:[/bold] {len(report.removed_image_files)}  |  "
         f"[bold]Removed <img> tags:[/bold] {report.removed_img_tags}  |  "
         f"[bold]Empty wrappers cleaned:[/bold] {report.removed_empty_wrappers}\n"
+        f"[bold]Text headers/pages removed:[/bold] {report.removed_text_nodes}  |  "
         f"[bold]Anchors preserved:[/bold] {len(report.migrated_anchors)}  |  "
         f"[bold]TOC labels cleaned:[/bold] {report.cleaned_toc_labels}  |  "
         f"[bold]Payload removed:[/bold] {_format_bytes(report.bytes_removed)}"
@@ -217,19 +219,46 @@ def _render_clean_report(report: CleanReport) -> None:
                 action,
             )
         console.print(table)
-    else:
+    elif not report.text_candidates:
         console.print(
             f"[green]No repeated images found meeting threshold (min_repeats={report.min_repeats})."
             "[/green]"
         )
+
+    if report.text_candidates:
+        txt_table = Table(title="Repeated Text Header / Page-Number Candidates")
+        txt_table.add_column("Kind")
+        txt_table.add_column("Sample")
+        txt_table.add_column("Occurrences", justify="right")
+        txt_table.add_column("Files", justify="right")
+        txt_table.add_column("Action")
+        for tcand in report.text_candidates:
+            action = (
+                "[red]REMOVE[/red]"
+                if tcand.selected
+                else f"[dim]SKIP ({tcand.skip_reason or 'filtered'})[/dim]"
+            )
+            txt_table.add_row(
+                tcand.kind,
+                tcand.sample_text[:60],
+                str(tcand.occurrences),
+                str(tcand.files_affected),
+                action,
+            )
+        console.print(txt_table)
 
 
 def _render_forge_report(report: ForgeReport) -> None:
     """Render a combined ForgeReport summary using Rich."""
     stages: list[str] = []
     if report.clean_report is not None:
+        text_part = (
+            f", {report.clean_report.removed_text_nodes} text headers/pages"
+            if report.clean_report.removed_text_nodes
+            else ""
+        )
         stages.append(
-            f"clean ({len(report.clean_report.removed_image_files)} files, "
+            f"clean ({len(report.clean_report.removed_image_files)} files{text_part}, "
             f"{len(report.clean_report.migrated_anchors)} anchors preserved)"
         )
     if report.fix_report is not None:
@@ -277,9 +306,17 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
         else "[bold red]ERRORS REMAIN[/bold red]"
     )
     cover_line = (
-        f"yes ({report.cover_dimensions[0]}x{report.cover_dimensions[1]})"
+        f"yes ({report.cover_dimensions[0]}x{report.cover_dimensions[1]}, {report.cover_source})"
         if report.has_cover and report.cover_dimensions
-        else ("yes" if report.has_cover else "no")
+        else (f"yes ({report.cover_source})" if report.has_cover else "no")
+    )
+    outline_note = (
+        f", {report.outline_chapters_used} from PDF outline" if report.outline_chapters_used else ""
+    )
+    headers_note = (
+        f"  |  [bold]Headers/footers stripped:[/bold] {report.headers_footers_removed}"
+        if report.headers_footers_removed
+        else ""
     )
     frontmatter_parts: list[str] = []
     if report.has_title_page:
@@ -292,20 +329,25 @@ def _render_pdf_convert_report(report: PdfConvertReport) -> None:
     frontmatter_line = (
         f"\n[bold]Front matter:[/bold] {', '.join(frontmatter_parts)}" if frontmatter_parts else ""
     )
+    tables_note = (
+        f", {report.tables_rasterized} tables rasterized" if report.tables_rasterized else ""
+    )
     lines = (
         f"[bold]Input PDF:[/bold] {report.input_path} ({report.page_count} pages)\n"
         f"[bold]Output EPUB:[/bold] {report.output_path} ({_format_bytes(report.output_bytes)})\n"
         f"[bold]Metadata:[/bold] {report.title} — {report.author} ({report.language})\n"
         f"[bold]Cover:[/bold] {cover_line}  |  "
-        f"[bold]Structure:[/bold] {report.chapter_count} chapters, "
-        f"{report.paragraph_count} paragraphs\n"
-        f"[bold]Images:[/bold] {report.illustrations_kept} illustrations kept, "
+        f"[bold]Structure:[/bold] {report.chapter_count} chapters{outline_note}, "
+        f"{report.paragraph_count} paragraphs{headers_note}\n"
+        f"[bold]Images:[/bold] {report.illustrations_kept} illustrations kept{tables_note}, "
         f"{report.images_discarded_repeated} repeated discarded, "
         f"{report.images_discarded_small} tiny discarded"
         f"{frontmatter_line}\n"
         f"[bold]Post-audit:[/bold] {status}"
     )
     console.print(Panel(lines, title="PDF to EPUB Summary", expand=False))
+    for warn in report.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
     if report.toc_title_fallback_used and report.toc_page_title:
         console.print(
             f"[dim]Tip: No printed TOC heading found; used '{report.toc_page_title}'. "
@@ -708,6 +750,16 @@ def clean_cmd(
             help="Also strip trailing printed-PDF dot leaders and page numbers in TOC.",
         ),
     ] = False,
+    clean_text_headers: Annotated[
+        bool,
+        typer.Option(
+            "--clean-text-headers/--no-clean-text-headers",
+            help=(
+                "Detect and remove repeated text running headers, footers, and standalone "
+                "page numbers while preserving anchors and scene dividers."
+            ),
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the clean report as JSON."),
@@ -729,6 +781,7 @@ def clean_cmd(
             max_area_ratio=effective_ratio,
             hashes=hashes,
             clean_toc=clean_toc,
+            clean_text_headers=clean_text_headers,
         )
     except ValueError as exc:
         console.print(f"[red]Error:[/red] {exc}")
@@ -782,6 +835,16 @@ def forge_cmd(
         typer.Option(
             "--clean-repeated/--no-clean-repeated",
             help="Remove repeated margin/watermark images while preserving anchors.",
+        ),
+    ] = None,
+    clean_text_headers: Annotated[
+        bool | None,
+        typer.Option(
+            "--clean-text-headers/--no-clean-text-headers",
+            help=(
+                "Remove repeated text running headers, footers, and standalone page numbers "
+                "while preserving anchors (enabled by standard/kindle/pingu presets)."
+            ),
         ),
     ] = None,
     min_repeats: Annotated[
@@ -953,6 +1016,7 @@ def forge_cmd(
             preset=preset,
             in_place=in_place,
             clean_repeated=clean_repeated,
+            clean_text_headers=clean_text_headers,
             min_repeats=min_repeats,
             max_area_ratio=max_area_ratio,
             clean_toc=clean_toc,
@@ -1051,7 +1115,7 @@ def pdf2epub_cmd(
     min_image_area: Annotated[
         float,
         typer.Option("--min-image-area", help="Minimum page-area ratio to keep an illustration."),
-    ] = 0.15,
+    ] = 0.05,
     repeat_threshold: Annotated[
         int,
         typer.Option(
@@ -1104,6 +1168,17 @@ def pdf2epub_cmd(
             "--cover-image",
             help="External cover image (JPG/PNG/WebP/TIFF/BMP). Sidecar <pdf_stem>.<ext> is "
             "also detected automatically.",
+        ),
+    ] = None,
+    cover_render_page: Annotated[
+        int | None,
+        typer.Option(
+            "--cover-render-page",
+            min=1,
+            help=(
+                "Explicit 1-based PDF page number to rasterize at high DPI as the EPUB cover "
+                "(useful for composite, vector, or text-over-image covers)."
+            ),
         ),
     ] = None,
     cover_size: Annotated[
@@ -1177,6 +1252,40 @@ def pdf2epub_cmd(
             ),
         ),
     ] = TrackingMode.CSS,
+    tables: Annotated[
+        TableMode,
+        typer.Option(
+            "--tables",
+            case_sensitive=False,
+            help=(
+                "How to handle detected ruled multi-column PDF tables: 'image' rasterizes each "
+                "table inline at high DPI so complex grids stay readable on Kindle/Kobo (default), "
+                "or 'text' keeps raw extracted text."
+            ),
+        ),
+    ] = TableMode.IMAGE,
+    clean_headers_footers: Annotated[
+        bool,
+        typer.Option(
+            "--clean-headers-footers/--no-clean-headers-footers",
+            help=(
+                "Automatically detect and strip repeated running headers, footers, and "
+                "margin page numbers (default enabled)."
+            ),
+        ),
+    ] = True,
+    outline_depth: Annotated[
+        int | None,
+        typer.Option(
+            "--outline-depth",
+            min=0,
+            help=(
+                "Max depth of native PDF outline/bookmarks (doc.get_toc()) for chapter splitting: "
+                "omit for auto (L1+L2 if <=80 entries, else L1), 0 to disable and use font "
+                "heuristics only, or 1/2/3..."
+            ),
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json", help="Emit the conversion report as JSON."),
@@ -1212,12 +1321,16 @@ def pdf2epub_cmd(
             cover_page=cover_page,
             cover_image_index=cover_image_index,
             cover_image=cover_image,
+            cover_render_page=cover_render_page,
             fit_illustrations=fit_illustrations,
             rotate_landscape=rotate_landscape,
             toc_page=toc_page,
             toc_title=toc_title,
             title_page=title_page,
             tracking=tracking,
+            tables=tables,
+            clean_headers_footers=clean_headers_footers,
+            outline_depth=outline_depth,
         )
     except (FileNotFoundError, ImportError, ValueError) as exc:
         console.print(f"[red]Error:[/red] {exc}")

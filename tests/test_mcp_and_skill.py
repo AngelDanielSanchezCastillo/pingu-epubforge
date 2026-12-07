@@ -61,6 +61,11 @@ def test_agent_skill_frontmatter_and_sections() -> None:
         "--rotate-landscape",
         "--preset",
         "pingu",
+        "--clean-text-headers",
+        "--clean-headers-footers",
+        "--outline-depth",
+        "--cover-render-page",
+        "--tables",
         "epubforge://guide/workflows",
     ):
         assert keyword in body
@@ -235,7 +240,17 @@ def test_mcp_server_exposes_workflow_resource_prompts_and_v020_schemas() -> None
 
     tools_by_name = {tool.name: tool for tool in tools}
     pdf_props = tools_by_name["convert_pdf_to_epub"].input_schema["properties"]
-    for param in ("toc_page", "toc_title", "title_page", "tracking", "rotate_landscape"):
+    for param in (
+        "toc_page",
+        "toc_title",
+        "title_page",
+        "tracking",
+        "rotate_landscape",
+        "cover_render_page",
+        "clean_headers_footers",
+        "outline_depth",
+        "tables",
+    ):
         assert param in pdf_props
 
     for tool_name in ("fix_epub", "forge_epub"):
@@ -243,6 +258,8 @@ def test_mcp_server_exposes_workflow_resource_prompts_and_v020_schemas() -> None
         for param in ("toc_page", "toc_title", "title_page", "rotate_landscape"):
             assert param in props
     assert "preset" in tools_by_name["forge_epub"].input_schema["properties"]
+    assert "clean_text_headers" in tools_by_name["forge_epub"].input_schema["properties"]
+    assert "clean_text_headers" in tools_by_name["clean_epub"].input_schema["properties"]
 
     resource_uris = {str(res.uri) for res in resources}
     assert "epubforge://guide/workflows" in resource_uris
@@ -251,6 +268,9 @@ def test_mcp_server_exposes_workflow_resource_prompts_and_v020_schemas() -> None
     assert "tracking" in guide_text
     assert "rotate_landscape" in guide_text
     assert "pingu" in guide_text
+    assert "clean_text_headers" in guide_text
+    assert "outline_depth" in guide_text
+    assert "cover_render_page" in guide_text
 
     prompt_names = {p.name for p in prompts}
     assert {

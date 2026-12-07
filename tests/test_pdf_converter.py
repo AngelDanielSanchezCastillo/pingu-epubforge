@@ -492,3 +492,498 @@ def test_pdf_to_epub_strips_xml_forbidden_control_chars(tmp_path: Path) -> None:
     report = pdf_to_epub(pdf_path, output_path=out_epub, language="en")
     assert report.audit_after.is_valid is True
     assert report.audit_after.errors == []
+
+
+def test_pdf_to_epub_strips_running_headers_footers_and_page_numbers(tmp_path: Path) -> None:
+    """Running headers/footers and page numbers inside 8%-16% margin bands are removed."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "running_headers.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Synthetic Manual", "author": "Example Author"})
+
+    for idx in range(1, 7):
+        page = doc.new_page(width=595, height=842)
+        # Running header at y=95 (~11.3% of 842, inside the 0.07 crop!)
+        page.insert_text((72, 95), "SYNTHETIC RUNNING HEADER", fontsize=9)
+        if idx in {1, 4}:
+            page.insert_text((72, 160), f"Chapter {1 if idx == 1 else 2}", fontsize=18)
+        page.insert_text(
+            (72, 220),
+            f"Legitimate body paragraph on page {idx} with normal prose.",
+            fontsize=11,
+        )
+        # Running footer and bare page number at y=755 (~89.7% of 842, inside bottom 0.07 crop!)
+        page.insert_text((72, 745), f"Synthetic Footer — {idx}", fontsize=9)
+        page.insert_text((290, 765), f"- {idx} -", fontsize=9)
+
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_clean = tmp_path / "headers_cleaned.epub"
+    rep_clean = pdf_to_epub(
+        pdf_path, output_path=out_clean, language="en", clean_headers_footers=True
+    )
+    assert rep_clean.audit_after.is_valid is True
+    assert rep_clean.headers_footers_removed >= 18
+
+    with zipfile.ZipFile(out_clean, "r") as zf:
+        all_text = "\n".join(
+            zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".xhtml")
+        )
+        assert "SYNTHETIC RUNNING HEADER" not in all_text
+        assert "Synthetic Footer" not in all_text
+        assert "- 1 -" not in all_text
+        assert "Legitimate body paragraph on page 1" in all_text
+        assert "Legitimate body paragraph on page 6" in all_text
+
+    # Opt-out preserves raw lines inside the margin crop
+    out_raw = tmp_path / "headers_kept.epub"
+    rep_raw = pdf_to_epub(pdf_path, output_path=out_raw, language="en", clean_headers_footers=False)
+    assert rep_raw.headers_footers_removed == 0
+
+
+def test_pdf_to_epub_uses_native_outline_and_respects_outline_depth(tmp_path: Path) -> None:
+    """Native PDF bookmarks (doc.get_toc()) split chapters cleanly with auto and explicit depth."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "outlined_manual.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Course Manual", "author": "Example Author"})
+
+    # 4 pages where headings use normal body font size (11pt) so font heuristic alone fails.
+    outline_specs = [
+        (1, "Part 1: Foundations", 1),
+        (2, "Lesson 1.1: Basics", 2),
+        (2, "Lesson 1.2: Practice", 3),
+        (3, "Subtopic 1.2.1: Detail", 3),
+        (1, "Part 2: Advanced", 4),
+    ]
+    for p_idx in range(1, 5):
+        page = doc.new_page(width=595, height=842)
+        if p_idx == 1:
+            page.insert_text((72, 120), "Part 1: Foundations", fontsize=11)
+            page.insert_text((72, 160), "Introductory content for part one.", fontsize=11)
+        elif p_idx == 2:
+            page.insert_text((72, 120), "Lesson 1.1: Basics", fontsize=11)
+            page.insert_text((72, 160), "Core concepts of lesson one.", fontsize=11)
+        elif p_idx == 3:
+            page.insert_text((72, 120), "Lesson 1.2: Practice", fontsize=11)
+            page.insert_text((72, 160), "Practice exercises text.", fontsize=11)
+            page.insert_text((72, 240), "Subtopic 1.2.1: Detail", fontsize=11)
+            page.insert_text((72, 280), "Detailed notes text.", fontsize=11)
+        else:
+            page.insert_text((72, 120), "Part 2: Advanced", fontsize=11)
+            page.insert_text((72, 160), "Advanced topics text.", fontsize=11)
+
+    doc.set_toc(outline_specs)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # Auto mode picks L1 + L2 (4 chapters, excludes L3 subtopic)
+    out_auto = tmp_path / "outlined_auto.epub"
+    rep_auto = pdf_to_epub(pdf_path, output_path=out_auto, language="en")
+    assert rep_auto.audit_after.is_valid is True
+    assert rep_auto.outline_chapters_used == 4
+    assert rep_auto.chapter_count == 4
+
+    # Explicit outline_depth=1 picks only L1 (2 chapters)
+    out_d1 = tmp_path / "outlined_d1.epub"
+    rep_d1 = pdf_to_epub(pdf_path, output_path=out_d1, language="en", outline_depth=1)
+    assert rep_d1.outline_chapters_used == 2
+    assert rep_d1.chapter_count == 2
+
+    # Explicit outline_depth=3 includes L1+L2+L3 (5 chapters)
+    out_d3 = tmp_path / "outlined_d3.epub"
+    rep_d3 = pdf_to_epub(pdf_path, output_path=out_d3, language="en", outline_depth=3)
+    assert rep_d3.outline_chapters_used == 5
+    assert rep_d3.chapter_count == 5
+
+    # Explicit outline_depth=0 disables native outline
+    out_d0 = tmp_path / "outlined_d0.epub"
+    rep_d0 = pdf_to_epub(pdf_path, output_path=out_d0, language="en", outline_depth=0)
+    assert rep_d0.outline_chapters_used == 0
+
+
+def test_pdf_to_epub_auto_renders_composite_vector_and_text_over_image_covers(
+    tmp_path: Path,
+) -> None:
+    """Page 1 falls back to high-DPI rendering for text-over-image, mosaic, and vector covers."""
+    pymupdf = pytest.importorskip("pymupdf")
+    import io
+
+    from PIL import Image
+
+    def _make_png(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Case 1: Full-bleed background image + >120 chars of overlaid cover text
+    pdf1 = tmp_path / "cover_text_over_bg.pdf"
+    d1 = pymupdf.open()
+    p0 = d1.new_page(width=595, height=842)
+    p0.insert_image(pymupdf.Rect(0, 0, 595, 842), stream=_make_png(400, 600, (40, 60, 120)))
+    p0.insert_text((72, 200), "SYNTHETIC COMPREHENSIVE EDITION GUIDE", fontsize=22)
+    p0.insert_text(
+        (72, 260),
+        "A detailed multi-line subtitle explaining the scope of this synthetic guide "
+        "for automated verification of overlaid cover text detection.",
+        fontsize=12,
+    )
+    p1 = d1.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "Chapter 1", fontsize=18)
+    p1.insert_text((72, 140), "Body prose in chapter one.", fontsize=11)
+    d1.save(str(pdf1))
+    d1.close()
+
+    rep1 = pdf_to_epub(pdf1, output_path=tmp_path / "c1.epub", language="en")
+    assert rep1.audit_after.is_valid is True
+    assert rep1.has_cover is True
+    assert rep1.cover_source == "rendered_page"
+    assert rep1.illustrations_kept == 0
+
+    # Case 2: Mosaic cover made of 3 separate small tiles (each < 0.45, sum >= 0.15)
+    pdf2 = tmp_path / "cover_mosaic.pdf"
+    d2 = pymupdf.open()
+    p0 = d2.new_page(width=595, height=842)
+    p0.insert_image(pymupdf.Rect(40, 40, 260, 300), stream=_make_png(220, 260, (180, 50, 50)))
+    p0.insert_image(pymupdf.Rect(300, 40, 540, 300), stream=_make_png(240, 260, (50, 180, 50)))
+    p0.insert_image(pymupdf.Rect(140, 340, 440, 600), stream=_make_png(300, 260, (50, 50, 180)))
+    p1 = d2.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "Chapter 1", fontsize=18)
+    p1.insert_text((72, 140), "Body prose after mosaic cover.", fontsize=11)
+    d2.save(str(pdf2))
+    d2.close()
+
+    rep2 = pdf_to_epub(pdf2, output_path=tmp_path / "c2.epub", language="en")
+    assert rep2.audit_after.is_valid is True
+    assert rep2.has_cover is True
+    assert rep2.cover_source == "rendered_page"
+    assert rep2.illustrations_kept == 0
+
+    # Case 3: Pure vector cover (30 drawn shapes, 0 raster images) + explicit cover_render_page
+    pdf3 = tmp_path / "cover_vector.pdf"
+    d3 = pymupdf.open()
+    p0 = d3.new_page(width=595, height=842)
+    for i in range(30):
+        p0.draw_rect(
+            pymupdf.Rect(20 + i * 5, 20 + i * 5, 575 - i * 5, 822 - i * 5), color=(0, 0, 0)
+        )
+    p0.insert_text((180, 400), "VECTOR TITLE", fontsize=24)
+    p1 = d3.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "Chapter 1", fontsize=18)
+    p1.insert_text((72, 140), "Body prose after vector cover.", fontsize=11)
+    d3.save(str(pdf3))
+    d3.close()
+
+    rep3 = pdf_to_epub(pdf3, output_path=tmp_path / "c3.epub", language="en")
+    assert rep3.audit_after.is_valid is True
+    assert rep3.has_cover is True
+    assert rep3.cover_source == "rendered_page"
+
+    rep3_explicit = pdf_to_epub(
+        pdf3, output_path=tmp_path / "c3_explicit.epub", language="en", cover_render_page=1
+    )
+    assert rep3_explicit.has_cover is True
+    assert rep3_explicit.cover_source == "rendered_page"
+
+    with pytest.raises(ValueError, match="cover_render_page"):
+        pdf_to_epub(pdf3, output_path=tmp_path / "bad.epub", cover_render_page=99)
+    with pytest.raises(ValueError, match="Cannot specify cover_render_page"):
+        pdf_to_epub(pdf3, output_path=tmp_path / "bad2.epub", cover_render_page=1, cover_page=1)
+
+
+def test_pdf_to_epub_toc_zero_link_fallback_and_vector_heavy_warning(tmp_path: Path) -> None:
+    """0-link printed TOC falls back to generated clickable TOC; vector-heavy PDF emits warning."""
+    pymupdf = pytest.importorskip("pymupdf")
+
+    # 1. PDF with a printed TOC whose labels don't match real chapters -> falls back to generated
+    pdf_toc = tmp_path / "unlinked_toc.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=595, height=842)
+    p1.insert_text((72, 100), "Índice", fontsize=14)
+    p1.insert_text((72, 130), "Módulo Desconocido Alfa .......... 5", fontsize=11)
+    p1.insert_text((72, 150), "Módulo Desconocido Beta .......... 15", fontsize=11)
+    p1.insert_text((72, 170), "Módulo Desconocido Gamma ......... 25", fontsize=11)
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 100), "Capítulo 1", fontsize=18)
+    p2.insert_text((72, 140), "Contenido del capítulo uno.", fontsize=11)
+    p3 = doc.new_page(width=595, height=842)
+    p3.insert_text((72, 100), "Capítulo 2", fontsize=18)
+    p3.insert_text((72, 140), "Contenido del capítulo dos.", fontsize=11)
+    doc.save(str(pdf_toc))
+    doc.close()
+
+    rep_toc = pdf_to_epub(pdf_toc, output_path=tmp_path / "unlinked_toc.epub", language="es")
+    assert rep_toc.audit_after.is_valid is True
+    assert rep_toc.toc_page_source == "generated"
+    assert rep_toc.inline_toc_entries_linked == 2
+    assert rep_toc.toc_page_title == "Índice"
+    assert rep_toc.warnings == []
+
+    # 2. Vector-heavy fixed-layout PDF emits clear warning without crashing
+    pdf_vec = tmp_path / "fixed_layout_vector.pdf"
+    vdoc = pymupdf.open()
+    for p_idx in range(3):
+        vp = vdoc.new_page(width=595, height=842)
+        for j in range(180):
+            x = 20 + (j % 15) * 35
+            y = 40 + (j // 15) * 55
+            vp.draw_rect(pymupdf.Rect(x, y, x + 20, y + 20), color=(0.2, 0.2, 0.2))
+        vp.insert_text((72, 100), f"Panel {p_idx + 1}", fontsize=14)
+    vdoc.save(str(pdf_vec))
+    vdoc.close()
+
+    rep_vec = pdf_to_epub(pdf_vec, output_path=tmp_path / "fixed_layout_vector.epub", language="en")
+    assert rep_vec.audit_after.is_valid is True
+    assert len(rep_vec.warnings) == 1
+    assert "fixed-layout" in rep_vec.warnings[0].lower()
+
+
+def test_pdf_to_epub_strips_vertical_margin_barcode_noise_and_noleader_toc_pages(
+    tmp_path: Path,
+) -> None:
+    """Rotated DRM/barcode symbol noise and no-leader linked TOC pages are stripped cleanly."""
+    pymupdf = pytest.importorskip("pymupdf")
+    pdf_path = tmp_path / "barcode_and_noleader_toc.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Synthetic Course", "author": "Example Author"})
+
+    barcode_noise = "--`,`,````,````````,``,,`,,,-`-`,,`,,`,`,,`-"
+
+    # Page 1: No-leader printed TOC page with internal LINK_GOTO links (like LaTeX hyperref)
+    p_toc = doc.new_page(width=595, height=842)
+    p_toc.insert_text((72, 100), "Contenido", fontsize=16)
+    for row in range(6):
+        y = 140 + row * 22
+        p_toc.insert_text((72, y), f"Lección {row + 1} Tema sintético   {row + 2}", fontsize=11)
+
+    # Pages 2..7: 6 real chapters with rotated vertical barcode stamp in the side margin
+    for ch_idx in range(1, 7):
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text((565, 500), barcode_noise, fontsize=7, rotate=90)
+        pg.insert_text((72, 120), f"Lección {ch_idx} Tema sintético", fontsize=16)
+        pg.insert_text(
+            (72, 165),
+            f"Contenido legítimo del capítulo {ch_idx} con texto narrativo normal.",
+            fontsize=11,
+        )
+
+    # Attach internal LINK_GOTO links on page 1 pointing to pages 2..7
+    p_toc_ref = doc[0]
+    for row in range(6):
+        y = 130 + row * 22
+        p_toc_ref.insert_link(
+            {
+                "kind": pymupdf.LINK_GOTO,
+                "from": pymupdf.Rect(70, y, 500, y + 16),
+                "page": row + 1,
+            }
+        )
+
+    doc.set_toc(
+        [
+            (1, "Contenido", 1),
+            *[(1, f"Lección {i} Tema sintético", i + 1) for i in range(1, 7)],
+        ]
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "barcode_and_noleader_toc.epub"
+    rep = pdf_to_epub(pdf_path, output_path=out_epub, language="es")
+    assert rep.audit_after.is_valid is True
+    assert rep.headers_footers_removed >= 6
+    assert rep.chapter_count == 6
+    assert rep.toc_page_source == "generated"
+    assert rep.toc_page_title == "Contenido"
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch_names = sorted(n for n in zf.namelist() if n.startswith("OEBPS/chapter_"))
+        assert len(ch_names) == 6
+        all_chapters = "\n".join(zf.read(n).decode("utf-8") for n in ch_names)
+        assert "````" not in all_chapters
+        assert ",,`,," not in all_chapters
+        assert "Tema sintético 2" not in all_chapters
+        assert "Contenido legítimo del capítulo 1" in all_chapters
+        assert "Contenido legítimo del capítulo 6" in all_chapters
+
+
+def test_pdf_to_epub_interleaves_inline_figures_in_vertical_reading_order(
+    tmp_path: Path,
+) -> None:
+    """Inline figures on mixed text+image pages are embedded right between surrounding text."""
+    pymupdf = pytest.importorskip("pymupdf")
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 180), (40, 120, 180)).save(buf, format="PNG")
+    fig_bytes = buf.getvalue()
+
+    pdf_path = tmp_path / "inline_figure.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 100), "Chapter 1: Diagrams", fontsize=18)
+    page.insert_text((72, 150), "In the figure below we can observe the workflow:", fontsize=11)
+    # Place figure vertically BETWEEN the two text blocks (~14% page area)
+    page.insert_image(pymupdf.Rect(97, 200, 497, 380), stream=fig_bytes)
+    page.insert_text(
+        (72, 430),
+        "After the diagram, the explanation continues seamlessly in the same chapter.",
+        fontsize=11,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "inline_figure.epub"
+    rep = pdf_to_epub(pdf_path, output_path=out_epub, language="en")
+    assert rep.audit_after.is_valid is True
+    assert rep.illustrations_kept == 1
+    assert rep.chapter_count == 1
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        names = set(zf.namelist())
+        # Embedded inline inside chapter_001.xhtml rather than pushed to a separate page
+        assert "OEBPS/illustration_001.xhtml" not in names
+        ch1 = zf.read("OEBPS/chapter_001.xhtml").decode("utf-8")
+        pos_before = ch1.index("In the figure below we can observe the workflow:")
+        pos_fig = ch1.index('<figure class="inline-figure">')
+        pos_after = ch1.index("After the diagram, the explanation continues seamlessly")
+        assert pos_before < pos_fig < pos_after
+
+
+def test_pdf_to_epub_rasterizes_ruled_tables_inline_and_pingu_preserves_orientation(
+    tmp_path: Path,
+) -> None:
+    """Ruled multi-column PDF tables rasterize inline by default and stay unrotated in pingu."""
+    pymupdf = pytest.importorskip("pymupdf")
+    import io
+
+    from PIL import Image
+
+    from pingu_epubforge.tools.forge import forge_epub
+
+    pdf_path = tmp_path / "ruled_table.pdf"
+    doc = pymupdf.open()
+    doc.set_metadata({"title": "Technical Spec", "author": "Example Author"})
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 100), "Chapter 1: Metrics", fontsize=18)
+    page.insert_text((72, 140), "Summary paragraph before the specification table.", fontsize=11)
+
+    # Draw a clean 4-row x 3-column ruled table (wide landscape bbox: 450x120)
+    col_xs = [72, 222, 372, 522]
+    row_ys = [180, 210, 240, 270, 300]
+    for y in row_ys:
+        page.draw_line((col_xs[0], y), (col_xs[-1], y), color=(0, 0, 0), width=1.0)
+    for x in col_xs:
+        page.draw_line((x, row_ys[0]), (x, row_ys[-1]), color=(0, 0, 0), width=1.0)
+
+    cells = [
+        ["Param", "Min", "Max"],
+        ["Alpha", "10", "20"],
+        ["Beta", "30", "40"],
+        ["Gamma", "50", "60"],
+    ]
+    for r_idx, row in enumerate(cells):
+        for c_idx, val in enumerate(row):
+            page.insert_text((col_xs[c_idx] + 8, row_ys[r_idx] + 20), val, fontsize=10)
+
+    page.insert_text((72, 350), "Concluding paragraph after the specification table.", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. Default tables="image" rasterizes the table inline and strips scrambled cell text
+    out_img = tmp_path / "ruled_table_img.epub"
+    rep_img = pdf_to_epub(pdf_path, output_path=out_img, language="en")
+    assert rep_img.audit_after.is_valid is True
+    assert rep_img.tables_rasterized == 1
+    assert rep_img.illustrations_kept == 1
+
+    with zipfile.ZipFile(out_img, "r") as zf:
+        ch1 = zf.read("OEBPS/chapter_001.xhtml").decode("utf-8")
+        pos_before = ch1.index("Summary paragraph before the specification table.")
+        pos_fig = ch1.index('<figure class="inline-figure">')
+        pos_after = ch1.index("Concluding paragraph after the specification table.")
+        assert pos_before < pos_fig < pos_after
+        assert "<p>Gamma</p>" not in ch1
+
+    # 2. Passing through forge --preset pingu (rotate_landscape="ccw") keeps inline table landscape
+    out_pingu = tmp_path / "ruled_table_pingu.epub"
+    rep_pingu = forge_epub(out_img, output_path=out_pingu, preset="pingu")
+    assert rep_pingu.audit_after.is_valid is True
+    with zipfile.ZipFile(out_pingu, "r") as zf:
+        tbl_img = next(n for n in zf.namelist() if "illustration_001" in n)
+        with Image.open(io.BytesIO(zf.read(tbl_img))) as im:
+            assert im.size[0] > im.size[1]  # still wide landscape, never rotated sideways!
+
+    # 3. tables="text" disables rasterization
+    out_txt = tmp_path / "ruled_table_txt.epub"
+    rep_txt = pdf_to_epub(pdf_path, output_path=out_txt, language="en", tables="text")
+    assert rep_txt.tables_rasterized == 0
+    assert rep_txt.illustrations_kept == 0
+
+
+def test_pdf_to_epub_warns_when_many_pages_lack_selectable_text(tmp_path: Path) -> None:
+    """Scanned/rasterized PDFs (>=30% image-only pages without text layer) emit a clear warning."""
+    pymupdf = pytest.importorskip("pymupdf")
+    import io
+
+    from PIL import Image
+
+    pdf_path = tmp_path / "scanned_pages.pdf"
+    doc = pymupdf.open()
+    for p_idx in range(4):
+        pg = doc.new_page(width=595, height=842)
+        buf = io.BytesIO()
+        Image.new("RGB", (300, 420), (200 - p_idx * 20, 200, 200)).save(buf, format="PNG")
+        pg.insert_image(pymupdf.Rect(20, 20, 575, 822), stream=buf.getvalue())
+    doc.save(str(pdf_path))
+    doc.close()
+
+    rep = pdf_to_epub(pdf_path, output_path=tmp_path / "scanned_pages.epub", language="en")
+    assert rep.audit_after.is_valid is True
+    assert any("selectable text" in w.lower() for w in rep.warnings)
+
+
+def test_pdf_to_epub_applies_page_rotation_to_extracted_images(tmp_path: Path) -> None:
+    """Images on PDF pages with page.rotation=270 are extracted upright, never double-rotated."""
+    pymupdf = pytest.importorskip("pymupdf")
+    import io
+
+    from PIL import Image
+
+    from pingu_epubforge.tools.forge import forge_epub
+
+    # Create a landscape unrotated PDF page (842x596) rotated 270 deg CW -> upright 596x842 portrait
+    pdf_path = tmp_path / "rotated_scan.pdf"
+    doc = pymupdf.open()
+    for idx in range(2):
+        pg = doc.new_page(width=842, height=596)
+        buf = io.BytesIO()
+        Image.new("RGB", (800, 560), (40 + idx * 50, 90, 140)).save(buf, format="PNG")
+        pg.insert_image(pymupdf.Rect(0, 0, 842, 596), stream=buf.getvalue())
+        pg.set_rotation(270)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    raw_epub = tmp_path / "rotated_scan.epub"
+    rep = pdf_to_epub(pdf_path, output_path=raw_epub, language="en")
+    assert rep.audit_after.is_valid is True
+    assert rep.has_cover is True
+    assert rep.illustrations_kept == 1
+
+    # Extracted interior page must already be upright portrait (560x800, h > w)
+    with zipfile.ZipFile(raw_epub, "r") as zf:
+        im_name = next(n for n in zf.namelist() if n.startswith("OEBPS/images/illustration_001"))
+        with Image.open(io.BytesIO(zf.read(im_name))) as im:
+            assert im.size[1] > im.size[0]
+
+    # Passing through preset="pingu" keeps upright portrait image untouched (still h > w)
+    pingu_epub = tmp_path / "rotated_scan.pingu.epub"
+    fp = forge_epub(raw_epub, output_path=pingu_epub, preset="pingu")
+    assert fp.audit_after.is_valid is True
+    with zipfile.ZipFile(pingu_epub, "r") as zf:
+        im_name = next(n for n in zf.namelist() if n.startswith("OEBPS/images/illustration_001"))
+        with Image.open(io.BytesIO(zf.read(im_name))) as im:
+            assert im.size[1] > im.size[0]

@@ -67,21 +67,22 @@ pingu-epubforge compress book.epub --max-mb 45 --max-height 2048 --json
 - Add `--flatten-alpha` only if the user agrees to flatten transparent PNGs onto white for extra size savings.
 - Check `target_met`, `saved_percent`, `quality_used`, and `audit_after.is_valid`.
 
-### 4. Remove Repeated Margin / Watermark Images (`clean`)
+### 4. Remove Repeated Margin / Watermark Images & Running Text Headers (`clean`)
 
 Step 1 — Preview first:
 
 ```bash
-pingu-epubforge clean book.epub --dry-run --min-repeats 5 --json
+pingu-epubforge clean book.epub --dry-run --min-repeats 5 --clean-text-headers --json
 ```
 
 Step 2 — Apply (optionally targeting specific hashes from `candidates[].sha256` with `--hash <prefix>`):
 
 ```bash
-pingu-epubforge clean book.epub --min-repeats 5 --clean-toc --json
+pingu-epubforge clean book.epub --min-repeats 5 --clean-text-headers --clean-toc --json
 ```
 
 - Preserves chapter/page anchor `id` attributes (e.g. `<p id="page_12">`) by migrating them to the next sibling element or keeping a lightweight anchor so `toc.ncx` links remain valid.
+- `--clean-text-headers` (opt-in on `clean`, enabled in `standard`/`kindle`/`pingu` forge presets) removes repeated running headers/footers and standalone page numbers while protecting scene dividers (`* * *`) and chapter headings.
 - The `--max-area-ratio 0.5` safeguard protects full-page illustrations from accidental removal.
 
 ### 5. All-in-One Preparation (`forge`)
@@ -104,7 +105,7 @@ pingu-epubforge forge book.epub --max-mb 45 --clean-repeated --fix-kindle --clea
 
 **What each `--preset` modifies (always inform the user clearly before/after applying):**
 - `none` *(default)*: conservative — only `--fix-kindle` is enabled; every other transformation is opt-in.
-- `standard`: full universal standardization — removes repeated watermarks (`--clean-repeated`), repairs Kindle/EPUB structure (`--fix-kindle`), strips TOC dot leaders (`--clean-toc`), normalizes Word/Calibre CSS (`--normalize-layout`), adds centered `titlepage.xhtml` (`--title-page`) and clickable `contents.xhtml` (`--toc-page standalone`), normalizes cover to `1600x2400` (2:3), and compresses images (`--compress --max-height 2048 --max-mb 45`). Leaves interior illustrations uncropped and unrotated.
+- `standard`: full universal standardization — removes repeated watermarks (`--clean-repeated`) and repeated text headers/page numbers (`--clean-text-headers`), repairs Kindle/EPUB structure (`--fix-kindle`), strips TOC dot leaders (`--clean-toc`), normalizes Word/Calibre CSS (`--normalize-layout`), adds centered `titlepage.xhtml` (`--title-page`) and clickable `contents.xhtml` (`--toc-page standalone`), normalizes cover to `1600x2400` (2:3), and compresses images (`--compress --max-height 2048 --max-mb 45`). Leaves interior illustrations uncropped and unrotated.
 - `kindle`: identical full standardization to `standard`, targeting Kindle's `1600x2560` (1:1.6) bookshelf cover ratio (no artwork rotation).
 - `pingu` *(author's opinionated signature preset)*: everything in `kindle` **plus** `--rotate-landscape ccw` (physically rotates horizontal/landscape interior spreads 90° CCW for full-screen e-reader viewing; never rotates the cover). Override any piece anytime (e.g. `--preset pingu --rotate-landscape none` or `--preset pingu --no-title-page`).
 
@@ -135,9 +136,15 @@ pingu-epubforge pdf2epub manuscript.pdf -o book.epub --title "Book Title" --auth
 - **Visual-line merging & tracked text (`--tracking`):**
   - Fragments sharing the same visual line are always merged left-to-right (preventing 1-letter-per-row splits and broken URLs).
   - `--tracking css|plain|keep` *(default `css`)*: `css` normalizes wide letter-spaced text for search/TTS and preserves the visual spacing with CSS `p.tracked { letter-spacing: 0.22em }`; `plain` normalizes to plain `<p>`; `keep` preserves literal spaces.
-- Adjust `--margin-top` / `--margin-bottom` (defaults `0.07`) if running headers or page numbers remain.
-- Adjust `--min-image-area` (default `0.15`) or `--repeat-threshold` (default `3`) if illustrations are over- or under-filtered.
-- Cover resolution priority: `--cover-image <file>` (JPG/PNG/WebP/TIFF/BMP → JPEG) → `--cover-page N` (optional `--cover-image-index K` when a page holds multiple visible images; errors if none) → automatic sidecar image with the same filename next to the PDF (e.g. `book.pdf` + `book.tiff`) → auto-detect within the first 5 pages (`--cover-search-pages`, automatically ignoring off-page pasteboard images and preferring portrait artwork). Normalized to `1600x2560` (`1:1.6`) by default; override with `--cover-size WxH` / `apple` / `keep` or `--no-cover`. Dedicated illustration pages are centered in full-page SVG wrappers preserving original uncropped aspect ratios by default; pass `--fit-illustrations` to fit portrait art to the `3:4` e-reader screen ratio (`1500x2000`, independent of `--cover-size`), and optionally `--rotate-landscape ccw|cw` to rotate horizontal/landscape spreads 90° for full-screen Kindle/Kobo viewing (combinable with `--fit-illustrations`; never rotates the cover).
+- **Running headers/footers, PDF outline, tables & fixed-layout warnings:**
+  - `--clean-headers-footers / --no-clean-headers-footers` *(default enabled)*: strips repeated running headers, footers, rotated margin barcodes, and margin page numbers (`12`, `- 12 -`, `Página 12`) automatically beyond `--margin-top` / `--margin-bottom`.
+  - `--outline-depth <int>`: uses native PDF bookmarks (`doc.get_toc()`) for chapter splitting (omit for auto: L1+L2 when `<= 80` entries else L1; `0` disables outline and uses font heuristics only; `1`/`2`/`3` sets explicit depth).
+  - `--tables image|text` *(default `image`)*: rasterizes ruled multi-column PDF tables inline at high DPI so complex grids stay legible on Kindle/Kobo instead of breaking into scrambled text.
+  - Inline figures on mixed text+image pages are interleaved in vertical reading order (`<figure class="inline-figure">`) directly between surrounding paragraphs.
+  - Always check `warnings[]` in JSON output: reports honest advisories when a PDF is fixed-layout, heavily vector-illustrated, or has `>= 30%` pages without a selectable text layer.
+- Adjust `--margin-top` / `--margin-bottom` (defaults `0.07`) if extra margin cropping is needed.
+- Adjust `--min-image-area` (default `0.05`) or `--repeat-threshold` (default `3`) if illustrations are over- or under-filtered.
+- Cover resolution priority: `--cover-image <file>` (JPG/PNG/WebP/TIFF/BMP → JPEG) → `--cover-render-page N` (high-DPI page rasterization) → `--cover-page N` (optional `--cover-image-index K` when a page holds multiple visible images; errors if none) → automatic sidecar image with the same filename next to the PDF (e.g. `book.pdf` + `book.tiff`) → auto-detect embedded cover within the first 5 pages (`--cover-search-pages`) → automatic page-1 rasterization fallback for composite, vector, or text-over-image covers. Normalized to `1600x2560` (`1:1.6`) by default; override with `--cover-size WxH` / `apple` / `keep` or `--no-cover`. Dedicated illustration pages are centered in full-page SVG wrappers preserving original uncropped aspect ratios by default; pass `--fit-illustrations` to fit portrait art to the `3:4` e-reader screen ratio (`1500x2000`, independent of `--cover-size`), and optionally `--rotate-landscape ccw|cw` to rotate horizontal/landscape spreads 90° for full-screen Kindle/Kobo viewing (combinable with `--fit-illustrations`; never rotates the cover).
 
 ## Reporting Results to the User
 

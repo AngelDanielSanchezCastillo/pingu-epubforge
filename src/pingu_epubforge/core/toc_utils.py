@@ -1221,6 +1221,61 @@ def ensure_epub_title_page(archive: EpubArchive, opf_path: str | None) -> tuple[
     return True, full_path
 
 
+def _parse_existing_standalone_toc(
+    doc_path: str,
+    xhtml_bytes: bytes,
+    archive_files: set[str],
+) -> tuple[str | None, list[InlineTocEntry], str | None]:
+    """Parse heading, entries (with canonical archive hrefs), and stylesheet from a TOC page."""
+    root = parse_xml_lenient(xhtml_bytes)
+    if root is None:
+        return None, [], None
+
+    heading: str | None = None
+    css_href: str | None = None
+    entries: list[InlineTocEntry] = []
+
+    for elem in root.iter():
+        tag = local_name(elem.tag)
+        if tag == "link" and css_href is None:
+            rel = (elem.get("rel") or "").lower()
+            href = (elem.get("href") or "").strip()
+            if "stylesheet" in rel and href:
+                css_href = href
+        elif tag in {"h1", "h2"} and heading is None:
+            txt = _element_plain_text(elem)
+            if txt:
+                heading = txt
+        elif tag == "li":
+            txt = _element_plain_text(elem)
+            if not txt:
+                continue
+            raw_href = _extract_single_internal_href(elem)
+            canonical_href: str | None = None
+            if raw_href is not None:
+                target_path, frag = resolve_epub_path(doc_path, raw_href)
+                if target_path in archive_files:
+                    canonical_href = f"{target_path}#{frag}" if frag else target_path
+            entries.append(InlineTocEntry(label=txt, href=canonical_href))
+
+    return heading, entries, css_href
+
+
+def _deduplicate_toc_entries(entries: Sequence[InlineTocEntry]) -> list[InlineTocEntry]:
+    """Deduplicate TOC entries by normalized label while preferring linked entries."""
+    result: list[InlineTocEntry] = []
+    index_by_key: dict[str, int] = {}
+    for entry in entries:
+        key = _normalize_title(entry.label) or entry.label.strip().casefold()
+        existing_idx = index_by_key.get(key)
+        if existing_idx is None:
+            index_by_key[key] = len(result)
+            result.append(entry)
+        elif result[existing_idx].href is None and entry.href is not None:
+            result[existing_idx] = entry
+    return result
+
+
 def apply_toc_page_mode_to_epub(
     archive: EpubArchive,
     opf_path: str | None,
@@ -1251,7 +1306,7 @@ def apply_toc_page_mode_to_epub(
     spine_xhtmls, nav_paths, all_targets = _collect_epub_chapter_targets(archive, opf_path)
     front_ids: set[str] = set()
     front_paths: set[str] = set()
-    existing_standalone_toc_paths: set[str] = set()
+    existing_standalone_toc_paths: list[str] = []
     for idref in opf_data.spine_idrefs:
         item = opf_data.manifest_by_id.get(idref)
         if item is None:
@@ -1274,13 +1329,14 @@ def apply_toc_page_mode_to_epub(
                 )
             )
             if is_existing_toc:
-                existing_standalone_toc_paths.add(item.full_path)
+                existing_standalone_toc_paths.append(item.full_path)
                 front_paths.add(item.full_path)
 
-    # Search for a printed broken TOC block to extract cleanly
+    # Search for all printed broken TOC blocks (including multi-page continuations)
     extracted_heading: str | None = None
-    extracted_entries: list[InlineTocEntry] | None = None
+    extracted_entries: list[InlineTocEntry] = []
     modified_files: list[str] = []
+    archive_file_set = set(archive.files.keys())
 
     for xhtml_path in spine_xhtmls:
         if xhtml_path in nav_paths or xhtml_path in front_paths or xhtml_path not in archive.files:
@@ -1295,34 +1351,59 @@ def apply_toc_page_mode_to_epub(
                 break
         if body is None:
             continue
-        found = _extract_first_printed_toc_from_container(
-            body, doc_path=xhtml_path, archive_files=set(archive.files.keys())
-        )
-        if found is not None:
-            extracted_heading, extracted_entries = found
+
+        file_changed = False
+        while True:
+            found = _extract_first_printed_toc_from_container(
+                body, doc_path=xhtml_path, archive_files=archive_file_set
+            )
+            if found is None:
+                break
+            block_heading, block_entries = found
+            if extracted_heading is None and block_heading:
+                extracted_heading = block_heading
+            extracted_entries.extend(block_entries)
+            file_changed = True
+
+        if file_changed:
             archive.files[xhtml_path] = serialize_xml_utf8(root)
             modified_files.append(xhtml_path)
-            break
 
     # Idempotency: if a clean standalone TOC page already exists and no new broken printed TOC
     # block was extracted, do not create a duplicate contents_1.xhtml page.
-    if extracted_entries is None and existing_standalone_toc_paths:
+    if not extracted_entries and existing_standalone_toc_paths:
         return 0, 0, None, False, []
 
-    full_path, rel_href, item_id = _unique_opf_item_path_and_id(
-        archive,
-        opf_data.opf_dir,
-        set(opf_data.manifest_by_id.keys()),
-        "contents.xhtml",
-        "contents",
-    )
+    updating_existing = bool(existing_standalone_toc_paths)
+    existing_css_href: str | None = None
+    combined_input_entries: list[InlineTocEntry] = []
+
+    if updating_existing:
+        full_path = existing_standalone_toc_paths[0]
+        rel_href = ""
+        item_id = ""
+        ex_heading, ex_entries, existing_css_href = _parse_existing_standalone_toc(
+            full_path, archive.files[full_path], archive_file_set
+        )
+        if extracted_heading is None and ex_heading:
+            extracted_heading = ex_heading
+        combined_input_entries = _deduplicate_toc_entries([*ex_entries, *extracted_entries])
+    else:
+        full_path, rel_href, item_id = _unique_opf_item_path_and_id(
+            archive,
+            opf_data.opf_dir,
+            set(opf_data.manifest_by_id.keys()),
+            "contents.xhtml",
+            "contents",
+        )
+        combined_input_entries = _deduplicate_toc_entries(extracted_entries)
 
     eligible_targets = [t for t in all_targets if t.href not in front_paths and t.href != full_path]
     resolved_entries: list[InlineTocEntry] = []
     entries_linked = 0
 
-    if extracted_entries is not None:
-        for entry in extracted_entries:
+    if combined_input_entries:
+        for entry in combined_input_entries:
             if entry.href is not None:
                 href = _rebase_existing_href(full_path, entry.href)
                 resolved_entries.append(
@@ -1339,6 +1420,20 @@ def apply_toc_page_mode_to_epub(
                     entries_linked += 1
                 else:
                     resolved_entries.append(entry)
+
+        # Fallback to generated clickable TOC when printed entries yield 0 or <25% links.
+        link_ratio = entries_linked / max(1, len(resolved_entries))
+        if eligible_targets and (
+            entries_linked == 0 or (len(eligible_targets) >= 2 and link_ratio < 0.25)
+        ):
+            resolved_entries = [
+                InlineTocEntry(
+                    label=target.title,
+                    href=make_relative_href(full_path, target.href, target.anchor_id),
+                )
+                for target in eligible_targets
+            ]
+            entries_linked = len(resolved_entries)
     else:
         if not eligible_targets:
             return 0, 0, None, False, []
@@ -1352,17 +1447,21 @@ def apply_toc_page_mode_to_epub(
         final_title,
         resolved_entries,
         language=opf_data.language or "en",
-        css_href=None,
+        css_href=existing_css_href,
         epub3=opf_data.version.startswith("3"),
     )
-    _insert_opf_spine_xhtml(
-        archive,
-        opf_path,
-        full_path=full_path,
-        rel_href=rel_href,
-        item_id=item_id,
-        xhtml_bytes=xhtml_bytes,
-        after_ids=front_ids,
-    )
-    modified_files.append(full_path)
+    if updating_existing:
+        archive.files[full_path] = xhtml_bytes
+    else:
+        _insert_opf_spine_xhtml(
+            archive,
+            opf_path,
+            full_path=full_path,
+            rel_href=rel_href,
+            item_id=item_id,
+            xhtml_bytes=xhtml_bytes,
+            after_ids=front_ids,
+        )
+    if full_path not in modified_files:
+        modified_files.append(full_path)
     return 1, entries_linked, final_title, fallback_used, modified_files

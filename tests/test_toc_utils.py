@@ -319,3 +319,107 @@ def test_fix_epub_standalone_toc_preserves_multi_anchor_ncx_chapters(tmp_path: P
         assert 'href="split_000.xhtml#c2">Capítulo 2</a>' in contents
         assert 'href="split_000.xhtml#c3">Capítulo 3</a>' in contents
         assert "......" not in contents
+
+
+def test_fix_epub_consolidates_continuation_toc_into_existing_contents_xhtml(
+    tmp_path: Path,
+) -> None:
+    """When contents.xhtml already exists and a chapter has continuation TOC lines, update it."""
+    from conftest import SyntheticChapter, build_synthetic_epub
+
+    epub_in = build_synthetic_epub(
+        tmp_path / "existing_toc_and_continuation.epub",
+        chapters=[
+            SyntheticChapter(
+                filename="contents.xhtml",
+                title="Contenido",
+                body_html=(
+                    '  <h1 id="contents-heading">Contenido</h1>\n'
+                    '  <ol class="inline-toc">\n'
+                    '    <li><a href="ch1.xhtml">Capítulo 1</a></li>\n'
+                    "  </ol>"
+                ),
+            ),
+            SyntheticChapter(
+                filename="ch1.xhtml",
+                title="Capítulo 1",
+                body_html=(
+                    "  <h1>Capítulo 1</h1>\n"
+                    "  <p>Capítulo 2 ............... 20</p>\n"
+                    "  <p>Capítulo 3 ............... 40</p>\n"
+                    "  <p>Texto del capítulo uno.</p>"
+                ),
+            ),
+            SyntheticChapter(
+                filename="ch2.xhtml",
+                title="Capítulo 2",
+                body_html="  <h1>Capítulo 2</h1><p>Texto dos.</p>",
+            ),
+            SyntheticChapter(
+                filename="ch3.xhtml",
+                title="Capítulo 3",
+                body_html="  <h1>Capítulo 3</h1><p>Texto tres.</p>",
+            ),
+        ],
+        language="es",
+    )
+
+    out_epub = tmp_path / "consolidated.epub"
+    report = fix_epub(epub_in, output_path=out_epub, toc_page="standalone")
+    assert report.audit_after.is_valid is True
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        names = set(zf.namelist())
+        assert "OEBPS/contents.xhtml" in names
+        assert not any("contents_1" in n for n in names)
+        contents = zf.read("OEBPS/contents.xhtml").decode("utf-8")
+        assert 'href="ch1.xhtml">Capítulo 1</a>' in contents
+        assert 'href="ch2.xhtml">Capítulo 2</a>' in contents
+        assert 'href="ch3.xhtml">Capítulo 3</a>' in contents
+        ch1 = zf.read("OEBPS/ch1.xhtml").decode("utf-8")
+        assert "..............." not in ch1
+        assert "Texto del capítulo uno." in ch1
+
+
+def test_fix_epub_standalone_toc_falls_back_when_printed_toc_has_zero_links(
+    tmp_path: Path,
+) -> None:
+    """When an extracted printed TOC yields 0 valid links, fall back to clickable real chapters."""
+    from conftest import SyntheticChapter, build_synthetic_epub
+
+    epub_in = build_synthetic_epub(
+        tmp_path / "unlinked_printed_toc.epub",
+        chapters=[
+            SyntheticChapter(
+                filename="front.xhtml",
+                title="Índice",
+                body_html=(
+                    "  <p>Índice</p>\n"
+                    "  <p>Unmatched Entry Alpha ....... 5</p>\n"
+                    "  <p>Unmatched Entry Beta ........ 19</p>\n"
+                    "  <p>Unmatched Entry Gamma ....... 33</p>"
+                ),
+            ),
+            SyntheticChapter(
+                filename="ch1.xhtml",
+                title="Capítulo 1: Inicio",
+                body_html="  <h1>Capítulo 1: Inicio</h1><p>Uno.</p>",
+            ),
+            SyntheticChapter(
+                filename="ch2.xhtml",
+                title="Capítulo 2: Desarrollo",
+                body_html="  <h1>Capítulo 2: Desarrollo</h1><p>Dos.</p>",
+            ),
+        ],
+        language="es",
+    )
+
+    out_epub = tmp_path / "fallback_toc.epub"
+    report = fix_epub(epub_in, output_path=out_epub, toc_page="standalone")
+    assert report.audit_after.is_valid is True
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        contents = zf.read("OEBPS/contents.xhtml").decode("utf-8")
+        assert 'href="ch1.xhtml"' in contents
+        assert 'href="ch2.xhtml"' in contents
+        assert "Unmatched Entry Alpha" not in contents

@@ -18,6 +18,13 @@ from pingu_epubforge.core.models import (
     AnchorMigration,
     CleanReport,
     RepeatedImageCandidate,
+    RepeatedTextCandidate,
+)
+from pingu_epubforge.core.text_cleanup import (
+    epub_header_cluster_key,
+    is_explicit_page_number,
+    is_structural_heading_like,
+    parse_bare_page_number,
 )
 from pingu_epubforge.core.xml_utils import (
     XHTML_NS,
@@ -40,6 +47,30 @@ _REMOVABLE_WRAPPERS = frozenset(
     {"p", "div", "span", "figure", "section", "aside", "header", "footer", "center"}
 )
 _BLOCK_PARENTS = frozenset({"body", "section", "div", "article", "main", "aside", "blockquote"})
+_TEXT_HEADER_TAGS = frozenset({"p", "div", "header", "footer"})
+_NON_LEAF_BLOCK_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "table",
+        "ul",
+        "ol",
+        "section",
+        "article",
+        "blockquote",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "footer",
+        "nav",
+    }
+)
+_PROTECTED_INLINE_TAGS = frozenset({"a", "img", "svg", "image", "math", "video", "audio"})
+_FRONTMATTER_NAME_TOKENS = ("cover", "titlepage", "title_page", "contents", "toc")
 
 
 def _build_nfc_map(files: dict[str, bytes]) -> dict[str, str]:
@@ -423,6 +454,261 @@ def _discover_candidates(
     return candidates
 
 
+def _is_frontmatter_xhtml(member: str, nav_members: set[str]) -> bool:
+    """Return ``True`` for navigation, cover, titlepage, or TOC documents to keep untouched."""
+    if member in nav_members:
+        return True
+    base = posixpath.basename(member).lower()
+    return any(tok in base for tok in _FRONTMATTER_NAME_TOKENS)
+
+
+def _is_eligible_text_header_node(elem: etree._Element) -> bool:
+    """Return ``True`` if ``elem`` is a leaf text block safe to inspect as a running header."""
+    if local_name(elem.tag) not in _TEXT_HEADER_TAGS:
+        return False
+    for desc in elem.iter():
+        if desc is elem:
+            continue
+        dtag = local_name(desc.tag)
+        if dtag in _NON_LEAF_BLOCK_TAGS or dtag in _PROTECTED_INLINE_TAGS:
+            return False
+    return True
+
+
+def _element_plain_text(elem: etree._Element) -> str:
+    """Extract normalized whitespace-collapsed plain text from an element."""
+    raw = "".join(str(chunk) for chunk in elem.itertext())
+    return " ".join(raw.split()).strip()
+
+
+def _collect_element_ids(elem: etree._Element) -> list[str]:
+    """Collect all ``id`` attributes on ``elem`` and its descendants in document order."""
+    ids: list[str] = []
+    for node in elem.iter():
+        node_id = node.get("id")
+        if node_id:
+            ids.append(node_id)
+    return ids
+
+
+def _remove_node_preserving_anchors(
+    elem: etree._Element,
+    file_path: str,
+    migrations: list[AnchorMigration],
+) -> None:
+    """Remove ``elem`` while preserving all ``id`` attributes on it or its descendants."""
+    parent = elem.getparent()
+    if parent is None:
+        return
+
+    anchor_ids = _collect_element_ids(elem)
+    if not anchor_ids:
+        _detach_preserving_tail(elem)
+        return
+
+    remaining = list(anchor_ids)
+    next_sib = elem.getnext()
+    if next_sib is not None and not next_sib.get("id"):
+        migrated_id = remaining.pop(0)
+        next_sib.set("id", migrated_id)
+        migrations.append(
+            AnchorMigration(
+                file_path=file_path,
+                anchor_id=migrated_id,
+                strategy="migrated_to_next_sibling",
+            )
+        )
+
+    if not remaining:
+        _detach_preserving_tail(elem)
+        return
+
+    idx = parent.index(elem)
+    tail = elem.tail
+    parent.remove(elem)
+    for offset, extra_id in enumerate(remaining):
+        anchor = _make_safe_anchor(parent, extra_id)
+        if offset == len(remaining) - 1:
+            anchor.tail = tail
+        parent.insert(idx + offset, anchor)
+        migrations.append(
+            AnchorMigration(
+                file_path=file_path,
+                anchor_id=extra_id,
+                strategy="preserved_empty_anchor",
+            )
+        )
+
+
+def _discover_text_header_candidates(
+    archive: EpubArchive,
+    xhtml_members: Sequence[str],
+    nav_members: set[str],
+    *,
+    min_repeats: int,
+) -> tuple[list[RepeatedTextCandidate], set[str], bool, bool]:
+    """Discover repeated running header/footer and page-number text candidates across XHTML files.
+
+    Returns:
+        ``(candidates, selected_header_keys, clean_explicit_page_nums, clean_bare_page_nums)``.
+    """
+    explicit_page_files: set[str] = set()
+    explicit_page_count = 0
+    explicit_page_sample = ""
+
+    bare_page_values: list[int] = []
+    bare_page_files: set[str] = set()
+    bare_page_sample = ""
+
+    header_counts: dict[str, int] = defaultdict(int)
+    header_files: dict[str, set[str]] = defaultdict(set)
+    header_samples: dict[str, str] = {}
+
+    for member in xhtml_members:
+        if _is_frontmatter_xhtml(member, nav_members):
+            continue
+        root = parse_xml_lenient(archive.files[member])
+        if root is None:
+            continue
+        for elem in root.iter():
+            if not _is_eligible_text_header_node(elem):
+                continue
+            txt = _element_plain_text(elem)
+            if not txt:
+                continue
+
+            if is_explicit_page_number(txt):
+                explicit_page_count += 1
+                explicit_page_files.add(member)
+                if not explicit_page_sample:
+                    explicit_page_sample = txt
+                continue
+
+            bare_val = parse_bare_page_number(txt)
+            if bare_val is not None:
+                # Ignore isolated copyright/calendar years unless part of a dense page sequence.
+                if not (1900 <= bare_val <= 2099):
+                    bare_page_values.append(bare_val)
+                    bare_page_files.add(member)
+                    if not bare_page_sample:
+                        bare_page_sample = txt
+                continue
+
+            key = epub_header_cluster_key(txt)
+            if key is not None:
+                header_counts[key] += 1
+                header_files[key].add(member)
+                if key not in header_samples:
+                    header_samples[key] = txt
+
+    candidates: list[RepeatedTextCandidate] = []
+    selected_header_keys: set[str] = set()
+
+    clean_explicit_page_nums = explicit_page_count >= 2
+    if explicit_page_count >= 2:
+        candidates.append(
+            RepeatedTextCandidate(
+                pattern="page_number_labeled",
+                sample_text=explicit_page_sample,
+                kind="page_number",
+                occurrences=explicit_page_count,
+                files_affected=len(explicit_page_files),
+                selected=True,
+            )
+        )
+
+    distinct_bare = len(set(bare_page_values))
+    clean_bare_page_nums = distinct_bare >= 3 and len(bare_page_values) >= 3
+    if clean_bare_page_nums:
+        candidates.append(
+            RepeatedTextCandidate(
+                pattern="page_number_bare",
+                sample_text=bare_page_sample,
+                kind="page_number",
+                occurrences=len(bare_page_values),
+                files_affected=len(bare_page_files),
+                selected=True,
+            )
+        )
+
+    for key, count in header_counts.items():
+        if count < min_repeats:
+            continue
+        sample = header_samples[key]
+        display_pat = key.split(":", 1)[1] if ":" in key else key
+        selected_header_keys.add(key)
+        candidates.append(
+            RepeatedTextCandidate(
+                pattern=display_pat,
+                sample_text=sample,
+                kind="repeated_header_footer",
+                occurrences=count,
+                files_affected=len(header_files[key]),
+                selected=True,
+            )
+        )
+
+    candidates.sort(key=lambda c: c.occurrences, reverse=True)
+    return candidates, selected_header_keys, clean_explicit_page_nums, clean_bare_page_nums
+
+
+def _clean_xhtml_text_headers(
+    file_path: str,
+    xml_bytes: bytes,
+    *,
+    selected_header_keys: set[str],
+    clean_explicit_page_nums: bool,
+    clean_bare_page_nums: bool,
+    seen_structural_keys: set[str],
+    migrations: list[AnchorMigration],
+) -> tuple[bytes, int]:
+    """Remove selected running header/footer and page-number text nodes while preserving anchors."""
+    root = parse_xml_lenient(xml_bytes)
+    if root is None:
+        return xml_bytes, 0
+
+    has_heading = any(local_name(el.tag) in {"h1", "h2"} for el in root.iter())
+    nodes_to_remove: list[etree._Element] = []
+
+    for elem in root.iter():
+        if not _is_eligible_text_header_node(elem):
+            continue
+        txt = _element_plain_text(elem)
+        if not txt:
+            continue
+
+        if clean_explicit_page_nums and is_explicit_page_number(txt):
+            nodes_to_remove.append(elem)
+            continue
+
+        if clean_bare_page_nums:
+            bare_val = parse_bare_page_number(txt)
+            if bare_val is not None and not (1900 <= bare_val <= 2099):
+                nodes_to_remove.append(elem)
+                continue
+
+        key = epub_header_cluster_key(txt)
+        if key is not None and key in selected_header_keys:
+            # If the repeated running header starts with a structural chapter keyword and this
+            # document has no <h1>/<h2>, keep the very first occurrence as the chapter title.
+            if (
+                not has_heading
+                and is_structural_heading_like(txt)
+                and key not in seen_structural_keys
+            ):
+                seen_structural_keys.add(key)
+                continue
+            nodes_to_remove.append(elem)
+
+    if not nodes_to_remove:
+        return xml_bytes, 0
+
+    for node in nodes_to_remove:
+        _remove_node_preserving_anchors(node, file_path, migrations)
+
+    return serialize_xml_utf8(root), len(nodes_to_remove)
+
+
 def clean_epub(
     input_path: Path | str,
     output_path: Path | str | None = None,
@@ -433,6 +719,8 @@ def clean_epub(
     max_area_ratio: float | None = 0.5,
     hashes: Sequence[str] | None = None,
     clean_toc: bool = False,
+    clean_images: bool = True,
+    clean_text_headers: bool = False,
 ) -> CleanReport:
     """Detect and safely remove repeated margin/watermark images from an EPUB.
 
@@ -518,15 +806,36 @@ def clean_epub(
             elif lower.endswith(".ncx") and ncx_member is None:
                 ncx_member = member
 
-    image_refs = _count_image_references(archive, xhtml_members, nfc_map)
-    candidates = _discover_candidates(
-        archive,
-        media_type_by_path,
-        image_refs,
-        min_repeats=min_repeats,
-        max_area_ratio=max_area_ratio,
-        hashes=hashes,
+    image_refs = _count_image_references(archive, xhtml_members, nfc_map) if clean_images else {}
+    candidates = (
+        _discover_candidates(
+            archive,
+            media_type_by_path,
+            image_refs,
+            min_repeats=min_repeats,
+            max_area_ratio=max_area_ratio,
+            hashes=hashes,
+        )
+        if clean_images
+        else []
     )
+
+    text_candidates: list[RepeatedTextCandidate] = []
+    selected_header_keys: set[str] = set()
+    clean_explicit_page_nums = False
+    clean_bare_page_nums = False
+    if clean_text_headers:
+        (
+            text_candidates,
+            selected_header_keys,
+            clean_explicit_page_nums,
+            clean_bare_page_nums,
+        ) = _discover_text_header_candidates(
+            archive,
+            xhtml_members,
+            nav_members,
+            min_repeats=min_repeats,
+        )
 
     selected_paths: set[str] = set()
     projected_bytes = 0
@@ -550,12 +859,15 @@ def clean_epub(
             cleaned_toc_labels=0,
             bytes_removed=projected_bytes,
             audit_after=None,
+            text_candidates=text_candidates,
+            removed_text_nodes=sum(c.occurrences for c in text_candidates if c.selected),
         )
 
     # Apply anchor-preserving DOM cleanup across all XHTML/HTML documents
     migrations: list[AnchorMigration] = []
     total_removed_tags = 0
     total_removed_wrappers = 0
+    total_removed_text_nodes = 0
 
     if selected_paths:
         for member in xhtml_members:
@@ -584,6 +896,26 @@ def clean_epub(
 
         for img_path in selected_paths:
             archive.files.pop(img_path, None)
+
+    if clean_text_headers and (
+        selected_header_keys or clean_explicit_page_nums or clean_bare_page_nums
+    ):
+        seen_structural_keys: set[str] = set()
+        for member in xhtml_members:
+            if _is_frontmatter_xhtml(member, nav_members):
+                continue
+            updated, removed_count = _clean_xhtml_text_headers(
+                member,
+                archive.files[member],
+                selected_header_keys=selected_header_keys,
+                clean_explicit_page_nums=clean_explicit_page_nums,
+                clean_bare_page_nums=clean_bare_page_nums,
+                seen_structural_keys=seen_structural_keys,
+                migrations=migrations,
+            )
+            if removed_count > 0:
+                archive.files[member] = updated
+                total_removed_text_nodes += removed_count
 
     cleaned_toc_labels = 0
     if clean_toc:
@@ -615,4 +947,6 @@ def clean_epub(
         cleaned_toc_labels=cleaned_toc_labels,
         bytes_removed=projected_bytes,
         audit_after=audit_after,
+        text_candidates=text_candidates,
+        removed_text_nodes=total_removed_text_nodes,
     )

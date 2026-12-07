@@ -23,6 +23,13 @@ class TrackingMode(StrEnum):
     KEEP = "keep"
 
 
+class TableMode(StrEnum):
+    """How ``pdf2epub`` handles detected multi-column grid tables in PDFs."""
+
+    IMAGE = "image"
+    TEXT = "text"
+
+
 class TocPageMode(StrEnum):
     """How HTML Table of Contents pages are handled in the EPUB spine."""
 
@@ -280,6 +287,19 @@ class RepeatedImageCandidate:
 
 
 @dataclass(frozen=True)
+class RepeatedTextCandidate:
+    """Candidate repeated running header/footer or page-number text pattern."""
+
+    pattern: str
+    sample_text: str
+    kind: str
+    occurrences: int
+    files_affected: int
+    selected: bool
+    skip_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class AnchorMigration:
     """Record of an element ``id`` preserved when removing an empty image wrapper."""
 
@@ -305,6 +325,8 @@ class CleanReport:
     cleaned_toc_labels: int
     bytes_removed: int
     audit_after: AuditReport | None = None
+    text_candidates: list[RepeatedTextCandidate] = field(default_factory=list)
+    removed_text_nodes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the clean report to a JSON-friendly dictionary."""
@@ -317,9 +339,13 @@ class CleanReport:
             "candidate_count": len(self.candidates),
             "selected_candidate_count": sum(1 for c in self.candidates if c.selected),
             "candidates": [asdict(c) for c in self.candidates],
+            "text_candidate_count": len(self.text_candidates),
+            "selected_text_candidate_count": sum(1 for c in self.text_candidates if c.selected),
+            "text_candidates": [asdict(c) for c in self.text_candidates],
             "removed_image_files": list(self.removed_image_files),
             "removed_img_tags": self.removed_img_tags,
             "removed_empty_wrappers": self.removed_empty_wrappers,
+            "removed_text_nodes": self.removed_text_nodes,
             "migrated_anchors": [asdict(a) for a in self.migrated_anchors],
             "cleaned_toc_labels": self.cleaned_toc_labels,
             "bytes_removed": self.bytes_removed,
@@ -391,12 +417,17 @@ class PdfConvertReport:
     audit_after: AuditReport
     has_cover: bool = False
     cover_dimensions: tuple[int, int] | None = None
+    cover_source: str = "none"
     has_title_page: bool = False
     toc_page_source: str = "none"
     toc_page_title: str | None = None
     toc_title_fallback_used: bool = False
     inline_toc_blocks_rebuilt: int = 0
     inline_toc_entries_linked: int = 0
+    headers_footers_removed: int = 0
+    outline_chapters_used: int = 0
+    tables_rasterized: int = 0
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the PDF conversion report to a JSON-friendly dictionary."""
@@ -411,6 +442,7 @@ class PdfConvertReport:
             "paragraph_count": self.paragraph_count,
             "has_cover": self.has_cover,
             "cover_dimensions": list(self.cover_dimensions) if self.cover_dimensions else None,
+            "cover_source": self.cover_source,
             "has_title_page": self.has_title_page,
             "toc_page_source": self.toc_page_source,
             "toc_page_title": self.toc_page_title,
@@ -418,8 +450,12 @@ class PdfConvertReport:
             "illustrations_kept": self.illustrations_kept,
             "images_discarded_repeated": self.images_discarded_repeated,
             "images_discarded_small": self.images_discarded_small,
+            "headers_footers_removed": self.headers_footers_removed,
+            "outline_chapters_used": self.outline_chapters_used,
+            "tables_rasterized": self.tables_rasterized,
             "inline_toc_blocks_rebuilt": self.inline_toc_blocks_rebuilt,
             "inline_toc_entries_linked": self.inline_toc_entries_linked,
+            "warnings": list(self.warnings),
             "output_bytes": self.output_bytes,
             "audit_after": self.audit_after.to_dict(),
         }

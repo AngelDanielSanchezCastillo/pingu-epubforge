@@ -32,6 +32,7 @@ class _PresetDefaults:
     """Resolved default option values for a named ``forge`` preset."""
 
     clean_repeated: bool
+    clean_text_headers: bool
     clean_toc: bool
     fix_kindle: bool
     compress: bool
@@ -48,6 +49,7 @@ class _PresetDefaults:
 _FORGE_PRESETS: dict[ForgePreset, _PresetDefaults] = {
     ForgePreset.NONE: _PresetDefaults(
         clean_repeated=False,
+        clean_text_headers=False,
         clean_toc=False,
         fix_kindle=True,
         compress=False,
@@ -62,6 +64,7 @@ _FORGE_PRESETS: dict[ForgePreset, _PresetDefaults] = {
     ),
     ForgePreset.STANDARD: _PresetDefaults(
         clean_repeated=True,
+        clean_text_headers=True,
         clean_toc=True,
         fix_kindle=True,
         compress=True,
@@ -76,6 +79,7 @@ _FORGE_PRESETS: dict[ForgePreset, _PresetDefaults] = {
     ),
     ForgePreset.KINDLE: _PresetDefaults(
         clean_repeated=True,
+        clean_text_headers=True,
         clean_toc=True,
         fix_kindle=True,
         compress=True,
@@ -90,6 +94,7 @@ _FORGE_PRESETS: dict[ForgePreset, _PresetDefaults] = {
     ),
     ForgePreset.PINGU: _PresetDefaults(
         clean_repeated=True,
+        clean_text_headers=True,
         clean_toc=True,
         fix_kindle=True,
         compress=True,
@@ -143,6 +148,7 @@ def forge_epub(
     preset: ForgePreset | str = ForgePreset.NONE,
     in_place: bool = False,
     clean_repeated: bool | None = None,
+    clean_text_headers: bool | None = None,
     min_repeats: int = 5,
     max_area_ratio: float | None = 0.5,
     clean_toc: bool | None = None,
@@ -209,6 +215,9 @@ def forge_epub(
     defaults = _FORGE_PRESETS[resolved_preset]
 
     eff_clean_repeated = defaults.clean_repeated if clean_repeated is None else clean_repeated
+    eff_clean_text_headers = (
+        defaults.clean_text_headers if clean_text_headers is None else clean_text_headers
+    )
     eff_clean_toc = defaults.clean_toc if clean_toc is None else clean_toc
     eff_fix_kindle = defaults.fix_kindle if fix_kindle is None else fix_kindle
     eff_compress = defaults.compress if compress is None else compress
@@ -258,7 +267,7 @@ def forge_epub(
         work_dir = Path(tmp_dir)
         current = src
 
-        if eff_clean_repeated:
+        if eff_clean_repeated or eff_clean_text_headers:
             stage_clean = work_dir / "stage_1_cleaned.epub"
             clean_report = clean_epub(
                 current,
@@ -266,6 +275,8 @@ def forge_epub(
                 min_repeats=min_repeats,
                 max_area_ratio=max_area_ratio,
                 clean_toc=eff_clean_toc and not eff_fix_kindle,
+                clean_images=eff_clean_repeated,
+                clean_text_headers=eff_clean_text_headers,
             )
             current = stage_clean
 
@@ -345,7 +356,7 @@ def forge_epub(
                     current,
                     output_path=stage_toc,
                     min_repeats=max(min_repeats, 2),
-                    hashes=[],
+                    clean_images=False,
                     clean_toc=True,
                 )
                 current = stage_toc
